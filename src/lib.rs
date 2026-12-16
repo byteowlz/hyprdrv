@@ -1,5 +1,7 @@
 //! A Rune desktop assistant with local speech and a read-only guide.
 #[cfg(target_os = "macos")]
+mod catalog;
+#[cfg(target_os = "macos")]
 mod commands;
 #[cfg(target_os = "macos")]
 mod decide;
@@ -13,6 +15,8 @@ mod gateway;
 mod navigation;
 #[cfg(target_os = "macos")]
 mod planner;
+#[cfg(target_os = "macos")]
+mod preferences;
 #[cfg(target_os = "macos")]
 mod retrieval;
 #[cfg(target_os = "macos")]
@@ -44,6 +48,7 @@ const HELP: &str = "hyprdrv   Ask a desktop assistant
   hyprdrv guide --hotkey CHORD      Use a different shortcut, e.g. ctrl+shift+g
   hyprdrv guide --check             Test registration and quit without reading any window
 
+Open Settings with Cmd+, to configure EAVS and fetch models.
 Type your goal and press Return. Review each proposed step and click Run.
 Hold Space to give a command through eaRS. Release to submit. Esc cancels. Cmd+Q quits.
 

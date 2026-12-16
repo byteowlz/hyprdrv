@@ -14,6 +14,9 @@ use crate::driver::{self, Review, Task};
 use crate::model::{Rect, Services};
 use crate::voice::{LIMIT, Recording, Update};
 
+#[path = "settings.rs"]
+mod settings;
+
 const SIZE: (f32, f32) = (536., 256.);
 const FRAME: Duration = Duration::from_millis(16);
 
@@ -46,6 +49,9 @@ struct Panel {
     executing: bool,
     answer: String,
     marker: Option<OverlayHandle<()>>,
+    overlay: Option<OverlayHandle<Panel>>,
+    settings: settings::Editor,
+    saved: bool,
     visible: Arc<AtomicBool>,
     wake: Option<rune::Waker>,
 }
@@ -74,7 +80,9 @@ impl Panel {
 
     fn clear(&mut self) {
         self.highlight(None);
+        self.reset_size();
         *self = Self {
+            overlay: self.overlay.clone(),
             focused: self.focused,
             visible: self.visible.clone(),
             wake: self.wake.clone(),
@@ -205,6 +213,9 @@ impl Panel {
     }
 
     fn poll(&mut self, _: f64, tx: &mut Tx) -> bool {
+        if self.settings.open {
+            return self.settings.poll(tx);
+        }
         if self.task.is_some() {
             return self.poll_task(tx);
         }
@@ -272,7 +283,11 @@ impl Panel {
         if !self.accepts_input() {
             return false;
         }
+        if self.settings.open {
+            return self.settings_key(event, tx);
+        }
         match &event.key {
+            Key::Command(',') if !tx.key_repeat() => self.configure(tx),
             Key::Command('q') => {
                 self.clear();
                 tx.quit();
@@ -337,7 +352,7 @@ impl Panel {
         if focused && self.accepts_input() {
             self.highlight(self.review.as_ref().and_then(|r| r.point));
         }
-        if !focused && !self.executing {
+        if !focused && !self.executing && !self.settings.open {
             tx.instant();
             self.clear();
         }
@@ -382,11 +397,14 @@ fn view(s: &Panel, _: &mut Cx<Panel>) -> El {
                     .on_press::<Panel>(|_| {}),
             );
     }
+    if s.settings.open {
+        return settings::view(&s.settings);
+    }
     let mut body = String::new();
     let mut hint = "Hold Space to talk, or type a goal";
     let mut foot = "Release to submit   ·   Esc cancels";
     let mut command = ("Mic", Intent::Start);
-    let mut state = "Ready".to_string();
+    let mut state = if s.saved { "Saved" } else { "Ready" }.to_owned();
     let mut ink = white;
     let mut size = 22.;
     if let Some(review) = &s.review {
@@ -484,8 +502,8 @@ fn view(s: &Panel, _: &mut Cx<Panel>) -> El {
         )
         .child(
             row()
-                .absolute(353., 13.)
-                .size(153., 26.)
+                .absolute(if s.can_configure() { 295. } else { 353. }, 13.)
+                .size(if s.can_configure() { 103. } else { 153. }, 26.)
                 .center()
                 .gap(8.)
                 .child(el().size(7., 7.).radius(4.).fill(mint))
@@ -531,6 +549,9 @@ fn view(s: &Panel, _: &mut Cx<Panel>) -> El {
                 .font(TextStyle::new(13., 480.))
                 .color(muted),
         );
+    if s.can_configure() {
+        root = root.child(settings::entry());
+    }
     if matches!(s.phase, Phase::Live(_)) {
         for (i, level) in s.levels.iter().enumerate() {
             let h = 3. + level * 17.;
@@ -621,6 +642,8 @@ pub fn run(services: Services) -> Result<(), String> {
                     ..Panel::default()
                 },
             );
+            let own = panel.clone();
+            panel.update(move |p, _| p.overlay = Some(own));
             let handle = host.handle();
             host.handle().update(move |_, _| {
                 panel.show();

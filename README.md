@@ -59,12 +59,33 @@ the task to a planner. The decision model sees up to five relevant actions
 plus the two routing choices. The planner retains the full tool catalog.
 A score of 0.85 is a provisional routing threshold, never permission to act.
 
-Create a private file at `$XDG_CONFIG_HOME/hyprdrv/eavs.toml` (defaults to
-`~/.config/hyprdrv/eavs.toml`). Use a virtual key scoped to your exact
-providers and models. Keep this file readable only by your user. Substitute
-your own route names and model IDs.
+### Configure EAVS
+
+Open **Settings** from the idle panel or press **Command + ,**.
+
+1. Enter your HTTPS gateway origin, without a path. Leave it empty for a
+   local EAVS installation. Paste a scoped virtual key into **Virtual key**.
+2. Click **Fetch models**. This reads the key-filtered EAVS catalog without
+   sending a goal. Open either dropdown to search by provider or model.
+   **Down** from a model field opens the list. Use the arrow keys to browse,
+   **Return** to choose, and **Esc** to go back.
+3. Choose a chat planner and, optionally, a System One decision model.
+   Selecting a model fills both fields. The gateway may omit working routes
+   from its catalog. You can still enter the provider and physical model ID
+   manually. **No decision** clears both decision fields.
+4. **Test connection** tries the draft using a fixed question. **Save**
+   or **Command + S** applies the changes to the next goal. **Cancel** or
+   **Esc** discards edits. An already-submitted request can still finish.
+
+Settings writes a private, user-only TOML file at
+`$XDG_CONFIG_HOME/hyprdrv/eavs.toml` (defaults to
+`~/.config/hyprdrv/eavs.toml`). The key is stored as plaintext in that file.
+The editor hides saved keys. Leave the key field blank to keep the current
+key, or enter a new one when changing gateways. Saving can reformat the file
+and remove comments. You can also configure it by hand.
 
 ```toml
+base_url = "https://eavs.example.org"
 provider = "my-planner"
 model = "my-chat-model"
 key = "YOUR_SCOPED_VIRTUAL_KEY"
@@ -74,12 +95,13 @@ provider = "my-decider"
 model = "vllm-sr/d3-lite"
 ```
 
-The optional decision endpoint uses System One. The planner uses OpenAI
-Chat Completions. The client reads the port and listener token from the
-EAVS config in the same config root or uses `EAVS_AUTH_TOKEN` for the
-listener token. It connects only to loopback with proxies and redirects
-disabled. EAVS may log or forward requests to another machine. Check your
-provider and logging settings before submitting private goals.
+When `base_url` is set, hyprdrv uses verified HTTPS and the virtual key alone.
+The client needs no local EAVS service or listener token. Omit `base_url` for
+loopback. In that case the port and listener token come from
+`eavs/config.toml` in the same config root. `EAVS_AUTH_TOKEN` overrides the
+local listener token. The client disables proxies and redirects. EAVS may log
+or forward requests. Check provider and logging settings before submitting
+private goals.
 
 ```sh
 cargo run --locked -- check-models
@@ -87,6 +109,7 @@ cargo run --locked -- check-models
 
 This sends a fixed scheduling question to each configured model and shows
 latency and the proposed step. It never opens a calendar or runs the proposal.
+
 Without EAVS, a locally installed `~/.cargo/bin/dcsnmkr` can suggest single
 actions for eligible requests using an already cached D3 Lite checkpoint.
 Cold CPU launches can be slow. The general planner requires EAVS.
