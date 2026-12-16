@@ -1,0 +1,25 @@
+[package]
+name = "hyprdrv"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Find controls in the focused window with a read-only Rune overlay"
+license = "MIT"
+
+[dependencies]
+rune = { git = "https://github.com/anomalyco/rune", rev = "de2b16de8d165955bd387e67d353198e49957bbf", default-features = false, features = ["accessibility", "metal-backend"] }
+unicode-segmentation = "1.12"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+accessibility = "0.2"
+accessibility-sys = "0.2"
+core-foundation = "0.10"
+core-graphics-types = "0.2"
+macos-accessibility-client = "0.0.2"
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "libc", "NSWorkspace", "NSRunningApplication"] }
+
+[profile.dev]
+debug = 0
+
+[lints.rust]
+unsafe_code = "deny"

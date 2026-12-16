@@ -1,0 +1,4 @@
+/target/
+/local/target/
+.trx/
+.DS_Store
