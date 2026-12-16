@@ -20,7 +20,7 @@ const AX_TIMEOUT: f32 = 0.08;
 const SCAN_BUDGET: Duration = Duration::from_millis(1200);
 const MAX_NODES: usize = 2048;
 const MAX_DEPTH: usize = 24;
-const MAX_CONTROLS: usize = 256;
+pub(crate) const MAX_CONTROLS: usize = 256;
 
 pub struct Window {
     pid: u32,
@@ -84,6 +84,17 @@ impl Window {
         generation: u64,
         cancelled: impl Fn() -> bool,
     ) -> Result<Vec<Control>, Problem> {
+        self.scan_with_buttons(generation, cancelled, |_, _| {})
+    }
+
+    // Keep platform references on the worker. The guide still receives only
+    // the plain snapshot, while navigation can bind a particular observation.
+    pub(crate) fn scan_with_buttons(
+        &self,
+        generation: u64,
+        cancelled: impl Fn() -> bool,
+        mut observe: impl FnMut(&Control, &AXUIElement),
+    ) -> Result<Vec<Control>, Problem> {
         let until = Instant::now() + SCAN_BUDGET;
         let checkpoint = || {
             if cancelled() {
@@ -124,6 +135,9 @@ impl Window {
                 if candidate(&role) {
                     checkpoint()?;
                     if let Some(control) = self.control(&node) {
+                        if role == "AXButton" {
+                            observe(&control, &node);
+                        }
                         controls.push(control);
                         if controls.len() == MAX_CONTROLS {
                             break;
@@ -148,6 +162,12 @@ impl Window {
         self.check()?;
         checkpoint()?;
         Ok(controls)
+    }
+
+    pub(crate) fn matches_button(&self, node: &AXUIElement, expected: &Control) -> bool {
+        node.role().is_ok_and(|v| v == "AXButton")
+            && self.control(node).as_ref() == Some(expected)
+            && frame_of(node) == Some(expected.frame)
     }
 
     // Read names only on enabled controls belonging to the original window.

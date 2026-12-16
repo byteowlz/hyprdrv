@@ -143,7 +143,6 @@ pub struct Search {
     controls: Vec<Control>,
     matches: Vec<usize>,
     selected: usize,
-    replace: bool,
 }
 
 impl Search {
@@ -155,7 +154,6 @@ impl Search {
             controls: vec![],
             matches: vec![],
             selected: 0,
-            replace: false,
         }
     }
     pub fn set_controls(&mut self, controls: Vec<Control>) {
@@ -186,15 +184,7 @@ impl Search {
                 .retain(|&i| i < seen.len() && !std::mem::replace(&mut seen[i], true));
         }
     }
-    pub fn example(&mut self, query: &str) {
-        self.clear();
-        self.type_text(query);
-        self.replace = true;
-    }
     pub fn type_text(&mut self, input: &str) {
-        if self.replace {
-            self.clear();
-        }
         for g in input.graphemes(true) {
             if self.query.len() + g.len() > 128 {
                 break;
@@ -208,14 +198,12 @@ impl Search {
         self.search();
     }
     pub fn backspace(&mut self) {
-        self.replace = false;
         if let Some((i, _)) = self.query.grapheme_indices(true).next_back() {
             self.query.truncate(i);
             self.search();
         }
     }
     pub fn clear(&mut self) {
-        self.replace = false;
         self.query.clear();
         self.selected = 0;
         self.matches.clear();
@@ -274,7 +262,8 @@ mod tests {
     #[test]
     fn query_edits_and_cycles_never_activate() {
         let mut s = sample();
-        s.example("Export");
+        s.type_text("Export");
+        s.clear();
         s.type_text("EDIT");
         assert_eq!(s.status(), "1 of 2");
         s.cycle(true);

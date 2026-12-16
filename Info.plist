@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleIdentifier</key>
+    <string>org.byteowlz.hyprdrv</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>CFBundleExecutable</key>
+    <string>hyprdrv</string>
+    <key>CFBundleShortVersionString</key>
+    <string>0.1.0</string>
+    <key>CFBundleVersion</key>
+    <string>1</string>
+    <key>CFBundleName</key>
+    <string>hyprdrv</string>
+    <key>NSAppleEventsUsageDescription</key>
+    <string>Open your Outlook calendar and read today’s appointments when you approve a schedule check.</string>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>Transcribe your speech with the local eaRS server when you start a recording.</string>
+</dict>
+</plist>

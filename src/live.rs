@@ -76,7 +76,7 @@ impl Panel {
         if self.session.is_none() {
             return root;
         }
-        view::render(root, &self.search, self.area, false)
+        view::render(root, &self.search, self.area)
     }
     fn focus(&mut self, focused: bool, tx: &mut Tx) {
         if let Some(session) = &mut self.session {

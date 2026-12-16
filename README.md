@@ -1,80 +1,151 @@
 # hyprdrv
 
-Find a control in the Mac app you’re using. Press **Control + Option + Space**,
-type part of its name and follow the green outline. You choose where to click.
+A Mac desktop assistant written in Rust with a Rune overlay. Bring it up
+over the app you’re using. **Hold Space**, say what you want, then release.
+You can also type a goal and press **Return**. Review the
+next step and click **Run**. Use **Esc** to stop.
 
-![The sample audio editor with Export highlighted](assets/guide.png)
+## Start
 
-## Try the sample
-
-Build with Git, Rust (tested with 1.97), macOS Command Line Tools and a
-Metal-capable Mac. Cargo fetches the pinned Rune revision and crates on the
-first build. No API key, model or account is needed.
+Use a Metal-capable Mac, Rust (tested with 1.97), Git and macOS Command Line
+Tools. The first build fetches the pinned Rune revision and crates.
 
 ```sh
 git clone https://github.com/byteowlz/hyprdrv.git
 cd hyprdrv
-cargo run --locked -- demo
+cargo run --locked
 ```
 
-The sample window uses synthetic controls. Type `edit` to highlight Trim and
-Split, then press Tab to switch between them. Escape clears the sample query.
-This mode works without Accessibility access.
+With Just, `just app` builds an ad-hoc signed local application at
+`target/hyprdrv.app`. Open it from Finder. Use **Control + Option + Space**
+to hide or show the overlay. **Command + Q** quits while it has focus.
+The microphone stays off until you choose to record. If an app takes
+focus during a step, click the overlay to resume. The first click returns
+focus. The shortcut can still cancel a task from another app.
 
-## Search a real window
+## Ask for a result
+
+* **What’s today’s schedule?** Review the proposed calendar. **Tab** changes
+  sources when both are available. **Run** opens the day and requests times
+  and titles. Results stay in the overlay and are never sent to the planner.
+* **Bring Safari forward.** The app requests activation and checks which
+  application actually came to the front.
+* **Next tab**, **zoom in** or **scroll down** request native navigation.
+  hyprdrv checks that the same control and window still exist before acting.
+  When it cannot confirm a change, it stops.
+* **Find Export** outlines a matching control. It does not activate it.
+
+Outlook for Mac needs Automation permission. It reads the default account’s
+default calendar. Its scripting interface can omit recurring meetings, so
+check the opened calendar. An empty Outlook result is inconclusive. The
+Google option opens the day in your default browser. A configured
+`gog` installation can read the primary Google calendar. Its account can
+differ from the browser login. Without that integration the browser opens
+and the assistant reports that it couldn’t read events. Choosing a calendar
+does not authorize trying another account.
+
+For window inspection and navigation, allow the app or launching terminal
+under **System Settings → Privacy & Security → Accessibility**, then restart
+if needed. Some apps lack usable native controls. Scans are bounded to 2,048
+nodes and 256 controls. The app uses Accessibility labels and frames. It
+doesn’t stream screenshots, capture editable field values, or automate by
+guessing mouse coordinates.
+
+## Decisions and planning
+
+Common requests resolve locally. For other goals, an optional [EAVS](https://github.com/byteowlz/eavs)
+route can ask a decision model to choose a single action, refuse, or hand
+the task to a planner. The decision model sees up to five relevant actions
+plus the two routing choices. The planner retains the full tool catalog.
+A score of 0.85 is a provisional routing threshold, never permission to act.
+
+Create a private file at `$XDG_CONFIG_HOME/hyprdrv/eavs.toml` (defaults to
+`~/.config/hyprdrv/eavs.toml`). Use a virtual key scoped to your exact
+providers and models. Keep this file readable only by your user. Substitute
+your own route names and model IDs.
+
+```toml
+provider = "my-planner"
+model = "my-chat-model"
+key = "YOUR_SCOPED_VIRTUAL_KEY"
+
+[decision]
+provider = "my-decider"
+model = "vllm-sr/d3-lite"
+```
+
+The optional decision endpoint uses System One. The planner uses OpenAI
+Chat Completions. The client reads the port and listener token from the
+EAVS config in the same config root or uses `EAVS_AUTH_TOKEN` for the
+listener token. It connects only to loopback with proxies and redirects
+disabled. EAVS may log or forward requests to another machine. Check your
+provider and logging settings before submitting private goals.
 
 ```sh
-cargo run --locked -- guide --check
-cargo run --locked -- guide
+cargo run --locked -- check-models
 ```
 
-The first command checks shortcut registration and reports the current
-Accessibility permission. The second runs in the foreground until you quit.
-It waits for the shortcut before looking up the frontmost app.
+This sends a fixed scheduling question to each configured model and shows
+latency and the proposed step. It never opens a calendar or runs the proposal.
+Without EAVS, a locally installed `~/.cargo/bin/dcsnmkr` can suggest single
+actions for eligible requests using an already cached D3 Lite checkpoint.
+Cold CPU launches can be slow. The general planner requires EAVS.
 
-1. For live search, allow the launching terminal or executable in **System
-   Settings → Privacy & Security → Accessibility**. Restart it if needed.
-2. Focus the window you want to search. Press **Control + Option + Space**.
-   Wait for the Find bar before typing.
-3. Type a control name. Tab or Down advances, Shift+Tab or Up goes back.
-   The strongest outline marks the current match. Up to six appear at a time.
-4. Click the control yourself or press Escape to dismiss. Enter has no action.
-   Press Ctrl-C in the launching terminal to quit the host.
+The planner can request the current window’s control labels, point to a
+control, propose a supported native navigation button or action, ask a
+question, or return an answer. Sharing labels requires review. Optional
+`HYPRDRV_VQTRS_PORT` orders labels via a trusted local vqtrs reranker with a
+120 ms deadline. It receives the goal and control labels. The planner gets
+bounded context with original indices. A button proposal must reference a
+pressable index from that exact observation. Every new action requires a
+fresh click on **Run**. A pending review expires in 30 seconds.
 
-For a conflicting shortcut, try `cargo run --locked -- guide --hotkey ctrl+shift+g`.
+A goal is bounded to six steps. Cancellation prevents later steps and
+discards pending replies. It can’t recall an already submitted request or
+undo a dispatched action. The app has no general shell, arbitrary typing,
+payment, or message-sending tool. Use `HYPRDRV_TIMING=1` for phase times
+without request content.
 
-## What it reads
+## Voice
 
-During a search, a worker inspects the focused window’s Accessibility tree.
-It looks for enabled controls such as buttons, checkboxes and links, reads
-their titles, descriptions and positions, and skips editable text subtrees.
-Control labels can contain private information. Search stays in memory.
-The guide does not collect screenshots, clipboard contents or audio, save
-queries, call a model, or inject clicks or keystrokes.
+Use a trusted local eaRS server with `dictation-drain/1` on
+`127.0.0.1:8765`. For an installed and configured server, start it separately
+with `ears server start --bind 127.0.0.1:8765`. Use `just speech-check` to
+test negotiation without opening the microphone.
 
-The guide checks window identity and bounds during refresh. It dismisses on
-focus loss, window movement, stale results or 30 seconds of inactivity.
-Controls can move between scans. Verify the target before clicking.
+Hold **Space** with an empty input or click **Mic**. Grant macOS microphone
+permission on first use and start again. Speak when **Listening** appears.
+Release Space or click **Finish** to submit the final text. Hitting the 25-second
+limit discards the command.
+**Esc** or switching away cancels and clears speech. The app streams mono
+audio to the local server. It saves neither audio nor transcripts. Check the
+server’s logging and listener settings separately.
 
-## Early development limits
+hyprdrv doesn’t identify speakers. Anyone audible while the microphone
+is active can influence the request. Only the completed, acknowledged
+transcript goes through the same command router as typed goals. This may
+send the text to configured model providers. Partial text stays in the
+overlay. **Run** remains a separate physical gesture for each action.
 
-The live adapter is macOS-only. Some applications omit accessible labels or
-use custom controls. A scan visits up to 2,048 nodes and returns up to 256
-controls. Large or slow windows may time out. The guide uses the display
-containing the largest part of the window. Restart after changing displays.
-Overlapping windows can obscure targets.
+## Keyboard guide
 
-Search, dismissal and geometry have synthetic tests. The sample render and
-native shortcut check do not verify live Accessibility results in other apps.
+Run `just guide` separately with the assistant closed. Focus the window you
+want to search and press **Control + Option + Space**. Type a control name.
+Tab advances and Shift + Tab goes back. Click the control yourself or press
+Esc to dismiss. The standalone guide never records or activates controls.
 
 ## Development
 
 ```sh
+cargo check --workspace
 just check-all
-cargo run --locked -- demo --scene edit --snap /tmp/hyprdrv.png
+just speech-check
+just native-check
 ```
 
-The demo also supports `blank`, `missing` and `denied` scenes for offscreen
-renders. The renderer needs a Metal device even without a visible window.
+Unit tests exercise input, routing, cancellation and authorization without
+accessing your desktop, microphone or accounts. The last two checks verify
+eaRS negotiation and shortcut registration. They do not prove live
+microphone capture, calendar access or desktop control.
 
 [MIT license](LICENSE)

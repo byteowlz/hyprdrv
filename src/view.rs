@@ -1,10 +1,7 @@
-//! One view for the live, transparent panel and the synthetic demo.
-use crate::fixture;
-use crate::model::{Problem, Rank, Rect, Search, Services, State};
-use rune::{
-    AppSpec, Color, Cx, El, Key, KeyEvent, RunOptions, Tx, WindowOptions, WindowSpec, el, oklch,
-    row, text, tok::TextStyle,
-};
+//! Transparent search overlay for the focused window.
+use rune::{Color, El, Key, KeyEvent, el, oklch, row, text, tok::TextStyle};
+
+use crate::model::{Rect, Search, State};
 
 pub fn edit(s: &mut Search, event: &KeyEvent) -> bool {
     match &event.key {
@@ -21,10 +18,10 @@ pub fn edit(s: &mut Search, event: &KeyEvent) -> bool {
     true
 }
 
-fn pill_position(s: &Search, area: Rect, sample: bool) -> Rect {
+fn pill_position(s: &Search, area: Rect) -> Rect {
     let w = 490f64.min(area.w - 24.);
     let x = (area.w - w) / 2.;
-    let y = if sample { 24. } else { 46. };
+    let y = 46.;
     let mut pill = Rect::new(x, y, w, 56.);
     if s.targets().any(|c| pill.intersect(&c.frame).is_some()) {
         pill.y = (area.h - 96.).max(0.);
@@ -32,7 +29,7 @@ fn pill_position(s: &Search, area: Rect, sample: bool) -> Rect {
     pill
 }
 
-pub fn render(mut root: El, s: &Search, area: Rect, sample: bool) -> El {
+pub fn render(mut root: El, s: &Search, area: Rect) -> El {
     let black = oklch(0.158, 0.008, 240.);
     let white = Color::WHITE;
     let mint = oklch(0.9, 0.156, 164.);
@@ -66,7 +63,7 @@ pub fn render(mut root: El, s: &Search, area: Rect, sample: bool) -> El {
                     }),
             );
     }
-    let pos = pill_position(s, area, sample);
+    let pos = pill_position(s, area);
     let w = pos.w as f32;
     let mut bar = row()
         .key("guide")
@@ -140,77 +137,40 @@ pub fn render(mut root: El, s: &Search, area: Rect, sample: bool) -> El {
     root.child(bar)
 }
 
-const SIZE: (f32, f32) = (840., 464.);
-
-fn sample(rank: Rank) -> Search {
-    let mut s = Search::new(rank);
-    s.set_controls(fixture::controls());
-    s.example("Export");
-    s
-}
-fn demo_view(s: &Search, _: &mut Cx<Search>) -> El {
-    render(
-        fixture::backdrop(),
-        s,
-        Rect::new(0., 0., SIZE.0.into(), SIZE.1.into()),
-        true,
-    )
-}
-fn demo_key(s: &mut Search, event: &KeyEvent, tx: &mut Tx) -> bool {
-    tx.instant();
-    if matches!(s.state, State::Error(_)) {
-        s.set_controls(fixture::controls());
-    }
-    edit(s, event)
-}
-pub fn demo(rank: Rank, args: Vec<String>) -> Result<(), String> {
-    let spec = AppSpec {
-        scenes: &[
-            ("edit", |s: &mut Search| s.example("edit")),
-            ("missing", |s| s.example("save")),
-            ("blank", |s| s.clear()),
-            ("denied", |s| s.fail(Problem::Permission)),
-        ],
-        on_key: Some(demo_key),
-        ..AppSpec::new(
-            "hyprdrv · Guide demo",
-            SIZE,
-            || sample(Services::default().rank),
-            demo_view,
-        )
-    };
-    rune::tooling::try_run_windows_with_args(RunOptions::default(), args, move |_| {
-        vec![
-            WindowSpec::new("demo", spec)
-                .state(sample(rank))
-                .options(WindowOptions {
-                    resizable: false,
-                    ..Default::default()
-                }),
-        ]
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{fixture, model::Services};
     use rune::{Env, Runtime};
+
+    const SIZE: (f32, f32) = (840., 464.);
+
+    fn search() -> Search {
+        let mut s = Search::new(Services::default().rank);
+        s.set_controls(fixture::controls());
+        s.type_text("Export");
+        s
+    }
 
     #[test]
     fn rune_keyboard_path_updates_rings_and_clears() {
         let mut rt = Runtime::new(
-            sample(Services::default().rank),
-            demo_view,
+            search(),
+            |s, _| render(el(), s, Rect::new(0., 0., SIZE.0.into(), SIZE.1.into())),
             SIZE,
             Env::new(true, 2.),
         );
-        rt.on_key = Some(demo_key);
+        rt.on_key = Some(|s, key, tx| {
+            tx.instant();
+            edit(s, key)
+        });
         rt.frame(0.);
         let key = |key| KeyEvent {
             key,
             mods: Default::default(),
         };
         assert!(rt.presented("match-0").is_some());
+        rt.key(key(Key::Escape));
         rt.key(key(Key::Text("edit".into())));
         rt.frame(0.016);
         assert!(rt.presented("match-1").is_some());
@@ -227,12 +187,12 @@ mod tests {
     }
     #[test]
     fn pill_moves_away_from_matches() {
-        let mut s = sample(Services::default().rank);
+        let mut s = search();
         let area = Rect::new(0., 0., 400., 500.);
         let mut items = fixture::controls();
         items[3].frame = Rect::new(100., 50., 60., 20.);
         s.set_controls(items);
-        let bar = pill_position(&s, area, false);
+        let bar = pill_position(&s, area);
         assert!(bar.y > 100. && bar.right() < area.w);
     }
 }

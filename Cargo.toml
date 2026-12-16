@@ -3,7 +3,7 @@ name = "hyprdrv"
 version = "0.1.0"
 edition = "2024"
 publish = false
-description = "Find controls in the focused window with a read-only Rune overlay"
+description = "An EAVS desktop assistant with Rune, macOS Accessibility and local eaRS input"
 license = "MIT"
 
 [dependencies]
@@ -11,6 +11,15 @@ rune = { git = "https://github.com/anomalyco/rune", rev = "de2b16de8d165955bd387
 unicode-segmentation = "1.12"
 
 [target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6"
+objc2-av-foundation = { version = "0.3", default-features = false, features = ["std", "AVCaptureDevice", "AVMediaFormat", "block2"] }
+cpal = "0.16"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+serde_json = "1"
+serde = { version = "1", features = ["derive"] }
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json"] }
+toml = "0.8"
+tungstenite = "0.28"
 accessibility = "0.2"
 accessibility-sys = "0.2"
 core-foundation = "0.10"

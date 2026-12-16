@@ -4,8 +4,19 @@ default:
 build:
     cargo build --locked
 
-demo:
-    cargo run --locked -- demo
+# Local, ad-hoc signed macOS application for Finder.
+app: build
+    mkdir -p target/hyprdrv.app/Contents/MacOS
+    cp Info.plist target/hyprdrv.app/Contents/Info.plist
+    cp "${CARGO_TARGET_DIR:-target}/debug/hyprdrv" target/hyprdrv.app/Contents/MacOS/hyprdrv
+    codesign --force --sign - target/hyprdrv.app
+    codesign --verify --strict target/hyprdrv.app
+
+talk:
+    cargo run --locked -- talk
+
+speech-check:
+    cargo run --locked -- talk --check
 
 guide:
     cargo run --locked -- guide

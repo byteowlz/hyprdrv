@@ -1,29 +1,59 @@
-//! A read-only desktop guide with separate sample and live entry points.
+//! A Rune desktop assistant with local speech and a read-only guide.
+#[cfg(target_os = "macos")]
+mod commands;
+#[cfg(target_os = "macos")]
+mod decide;
+#[cfg(target_os = "macos")]
+mod driver;
+#[cfg(target_os = "macos")]
+mod fast;
+#[cfg(target_os = "macos")]
+mod gateway;
+#[cfg(target_os = "macos")]
+mod navigation;
+#[cfg(target_os = "macos")]
+mod planner;
+#[cfg(target_os = "macos")]
+mod retrieval;
+#[cfg(target_os = "macos")]
+mod schedule;
+#[cfg(target_os = "macos")]
+mod timing;
+
+#[cfg(test)]
 mod fixture;
 #[cfg(target_os = "macos")]
 mod live;
 #[cfg(target_os = "macos")]
 mod macos;
 pub mod model;
+#[cfg(target_os = "macos")]
+mod talk;
 mod view;
+#[cfg(target_os = "macos")]
+mod voice;
 
 use model::Services;
 
-const HELP: &str = "hyprdrv   Find controls in the focused window
+const HELP: &str = "hyprdrv   Ask a desktop assistant
 
-  hyprdrv demo                      Try the interactive sample window
-  hyprdrv demo --snap FILE          Render the sample offscreen
+  hyprdrv [talk]                    Show the command overlay (Ctrl+Option+Space)
+  hyprdrv check-models              Test configured inference routes without taking action
+  hyprdrv talk --check              Check eaRS without opening the microphone
   hyprdrv guide                     Run the macOS guide (Ctrl+Option+Space)
   hyprdrv guide --hotkey CHORD      Use a different shortcut, e.g. ctrl+shift+g
   hyprdrv guide --check             Test registration and quit without reading any window
 
-Type a control name. Tab and Shift+Tab cycle matches. Esc dismisses the guide.
+Type your goal and press Return. Review each proposed step and click Run.
+Hold Space to give a command through eaRS. Release to submit. Esc cancels. Cmd+Q quits.
+
+In guide mode, type a control name. Tab and Shift+Tab cycle matches. Esc dismisses the guide.
 The guide highlights controls and never activates them.";
 
 pub fn run(services: Services) -> Result<(), String> {
     let mut args = std::env::args().skip(1);
     match args.next().as_deref() {
-        None | Some("--help" | "-h") => {
+        Some("--help" | "-h") => {
             println!("{HELP}");
             Ok(())
         }
@@ -31,23 +61,16 @@ pub fn run(services: Services) -> Result<(), String> {
             println!("hyprdrv {}", env!("CARGO_PKG_VERSION"));
             Ok(())
         }
-        Some("demo") => {
-            let args: Vec<_> = args.collect();
-            for pair in args.chunks(2) {
-                if pair.len() != 2
-                    || !matches!(
-                        pair[0].as_str(),
-                        "--snap" | "--scene" | "--tree" | "--script" | "--at"
-                    )
-                {
-                    return Err(
-                        "demo accepts --snap, --scene, --tree, --script and --at with values"
-                            .into(),
-                    );
-                }
-            }
-            view::demo(services.rank, args)
-        }
+        #[cfg(target_os = "macos")]
+        Some("check-models") if args.next().is_none() => gateway::check(),
+        #[cfg(target_os = "macos")]
+        None | Some("talk") => match args.next().as_deref() {
+            None => talk::run(services),
+            Some("--check") if args.next().is_none() => voice::check(),
+            _ => Err("talk accepts only --check".into()),
+        },
+        #[cfg(not(target_os = "macos"))]
+        None | Some("talk") => Err("talk requires macOS".into()),
         #[cfg(target_os = "macos")]
         Some("guide") => {
             let mut hotkey = "ctrl+alt+space".to_string();
