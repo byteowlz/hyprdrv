@@ -1,135 +1,146 @@
-//! Search a previously requested catalog. Opening or filtering never sends a request.
-use super::{
-    Color, Cursor, DECIDER, Editor, El, Key, KeyEvent, PROVIDER, Panel, TextEdit, TextStyle, Tx,
-    button, el, mint, row, text, text_input,
+//! Model choices come only from the user's current settings and an explicitly
+//! fetched catalog. The query stays in the overlay.
+use rune::{
+    Align, Color, El, GrowthSpec, Key, KeyEvent, ScrollSpec, TextEdit, Tx, col, el, text,
+    text_input,
 };
+
+use super::{DECIDER, Editor, PROVIDER, Page, Panel, chrome, icons};
 use crate::catalog::Model;
 
-const PAGE: usize = 4;
+const ROW: f32 = 38.;
+const PAGE: usize = 6;
 
 #[derive(Default)]
 pub(super) struct Picker {
-    field: Option<usize>,
-    pinned: Vec<Model>,
-    search: TextEdit,
+    pub(super) search: TextEdit,
+    items: Vec<Model>,
+    current: Option<Model>,
+    matches: Vec<usize>,
     cursor: usize,
 }
 
 impl Picker {
-    pub(super) fn open(&self) -> bool {
-        self.field.is_some()
+    pub(super) fn height(&self) -> f32 {
+        166. + ROW * self.matches.len().clamp(1, PAGE) as f32
     }
 
-    pub(super) fn reset_cursor(&mut self) {
+    fn filter(&mut self) {
+        let q = self.search.text.to_lowercase();
+        self.matches.clear();
+        for (i, pair) in self.items.iter().enumerate() {
+            if !q.is_empty() {
+                let value = if pair.model.is_empty() {
+                    "off".into()
+                } else {
+                    format!("{} {}", pair.provider, pair.model).to_lowercase()
+                };
+                if !q.split_whitespace().all(|word| value.contains(word)) {
+                    continue;
+                }
+            }
+            self.matches.push(i);
+        }
         self.cursor = 0;
     }
 
-    fn pin(&mut self, provider: &str, model: &str) {
-        let pair = Model {
-            provider: provider.trim().into(),
-            model: model.trim().into(),
-        };
-        if !pair.provider.is_empty() && !pair.model.is_empty() && !self.pinned.contains(&pair) {
-            self.pinned.push(pair);
+    fn row_key(&self, index: usize) -> String {
+        format!("choice-{}", self.matches[index])
+    }
+
+    fn step(&mut self, step: isize, tx: &mut Tx) {
+        if self.matches.is_empty() {
+            return;
         }
+        self.cursor = self
+            .cursor
+            .saturating_add_signed(step)
+            .min(self.matches.len() - 1);
+        tx.scroll_into_view(self.row_key(self.cursor));
     }
 }
 
+fn pair(provider: &str, model: &str) -> Option<Model> {
+    let provider = provider.trim();
+    let model = model.trim();
+    (!model.is_empty() && !provider.is_empty()).then(|| Model {
+        provider: provider.into(),
+        model: model.into(),
+    })
+}
+
 impl Editor {
-    fn matches(&self) -> Vec<&Model> {
-        let picker = &self.picker;
-        let offered = self.catalog.as_ref().map(|catalog| {
-            if picker.field == Some(DECIDER) {
-                &catalog.decisions
+    pub(super) fn populate(&mut self, i: usize) {
+        let mut current = pair(&self.fields[i].text, &self.fields[i + 1].text);
+        let off = Model {
+            provider: String::new(),
+            model: String::new(),
+        };
+        if i == DECIDER && current.is_none() {
+            current = Some(off.clone());
+        }
+        let mut items: Vec<_> = current.iter().cloned().collect();
+        if !self.destination_changed()
+            && let Some(original) = &self.original
+        {
+            let saved = if i == PROVIDER {
+                pair(&original.provider, &original.model)
             } else {
-                &catalog.planners
+                pair(&original.decision_provider, &original.decision_model)
+            };
+            if let Some(saved) = saved
+                && !items.contains(&saved)
+            {
+                items.push(saved);
             }
-        });
-        let words = picker.search.text.to_lowercase();
-        picker
-            .pinned
-            .iter()
-            .chain(
-                offered
-                    .into_iter()
-                    .flatten()
-                    .filter(|m| !picker.pinned.contains(m)),
-            )
-            .filter(|m| {
-                if words.is_empty() {
-                    return true;
+        }
+        if let Some(catalog) = &self.catalog {
+            let offered = if i == PROVIDER {
+                &catalog.planners
+            } else {
+                &catalog.decisions
+            };
+            let pinned = items.len();
+            for choice in offered {
+                if !items[..pinned].contains(choice) {
+                    items.push(choice.clone());
                 }
-                let pair = format!("{} {}", m.provider, m.model).to_lowercase();
-                words.split_whitespace().all(|word| pair.contains(word))
-            })
-            .collect()
-    }
-
-    fn close_picker(&mut self) {
-        if let Some(i) = self.picker.field {
-            self.fields[i + 1].focused = true;
+            }
         }
-        self.picker = Picker::default();
-    }
-
-    fn select(&mut self, pair: &Model) {
-        if let Some(i) = self.picker.field {
-            self.fields[i].replace_text(&pair.provider);
-            self.fields[i + 1].replace_text(&pair.model);
-            self.edited(i);
-            self.close_picker();
+        if i == DECIDER && !items.contains(&off) {
+            items.push(off);
         }
+        self.picker.items = items;
+        self.picker.current = current;
+        self.picker.filter();
     }
 
-    fn step(&mut self, by: isize) {
-        let last = self.matches().len().saturating_sub(1);
-        self.picker.cursor = self.picker.cursor.saturating_add_signed(by).min(last);
+    fn choose(&mut self, pair: &Model) {
+        let Page::Models(i) = self.page else {
+            return;
+        };
+        self.fields[i].replace_text(&pair.provider);
+        self.fields[i + 1].replace_text(&pair.model);
+        self.edited(i);
+        self.show(Page::Settings);
     }
 }
 
 impl Panel {
-    pub(super) fn open_picker(&mut self, i: usize, tx: &mut Tx) {
-        if !self.accepts_input() || !self.settings.open {
-            return;
-        }
-        tx.instant();
-        let s = &mut self.settings;
-        let mut picker = Picker {
-            field: Some(i),
-            ..Default::default()
-        };
-        picker.pin(&s.fields[i].text, &s.fields[i + 1].text);
-        if !s.destination_changed()
-            && let Some(p) = &s.original
-        {
-            if i == PROVIDER {
-                picker.pin(&p.provider, &p.model);
-            } else {
-                picker.pin(&p.decision_provider, &p.decision_model);
-            }
-        }
-        for field in &mut s.fields {
-            field.focused = false;
-        }
-        picker.search.focused = true;
-        s.picker = picker;
-    }
-
     pub(super) fn picker_key(&mut self, event: &KeyEvent, tx: &mut Tx) -> bool {
-        let s = &mut self.settings;
+        let picker = &mut self.settings.picker;
         match event.key {
-            Key::Escape => s.close_picker(),
-            Key::Up => s.step(-1),
-            Key::Down => s.step(1),
-            Key::PageUp => s.step(-(PAGE as isize)),
-            Key::PageDown => s.step(PAGE as isize),
+            Key::Up => picker.step(-1, tx),
+            Key::Down => picker.step(1, tx),
+            Key::PageUp => picker.step(-(PAGE as isize), tx),
+            Key::PageDown => picker.step(PAGE as isize, tx),
             Key::Enter if !tx.key_repeat() => {
-                let pair = s.matches().get(s.picker.cursor).copied().cloned();
-                if let Some(pair) = pair {
-                    s.select(&pair);
+                if let Some(&index) = picker.matches.get(picker.cursor) {
+                    let choice = picker.items[index].clone();
+                    self.settings.choose(&choice);
                 }
             }
-            Key::Enter | Key::Command('s') => {}
+            Key::Enter => (),
             _ => return false,
         }
         tx.instant();
@@ -137,168 +148,147 @@ impl Panel {
     }
 }
 
-pub(super) fn trigger(i: usize, y: f32) -> El {
-    let label = if i == PROVIDER {
-        "Choose planner model"
+fn choice(p: &Panel, i: usize) -> El {
+    let picker = &p.settings.picker;
+    let item = picker.items[picker.matches[i]].clone();
+    let selected = picker.current.as_ref() == Some(&item);
+    let name = if item.model.is_empty() {
+        "Off"
     } else {
-        "Choose decision model"
+        item.model.as_str()
     };
-    let stroke = |x, angle| {
-        el().absolute(x, 19.)
-            .size(8., 1.8)
-            .radius(1.)
-            .fill(Color::WHITE)
-            .rotate(angle)
-    };
-    row()
-        .absolute(470., y)
-        .size(40., 40.)
-        .key(label)
-        .label(label)
-        .radius(11.)
-        .cursor(Cursor::Pointer)
-        .fill(Color::WHITE.alpha(0.075))
-        .hover(Color::WHITE.alpha(0.16))
-        .focusable(true)
-        .focus_ring(1.5, 2., mint())
-        .on_key(|_: &mut Panel, _, _| false)
-        .child(stroke(13., 0.75))
-        .child(stroke(18., -0.75))
-        .on_press_tx(move |p: &mut Panel, tx| p.open_picker(i, tx))
+    let mut row = chrome::interactive(format!("{} {}", name, item.provider))
+        .size(316., ROW)
+        .px(8.)
+        .gap(9.)
+        .radius(10.)
+        .fill(if i == picker.cursor {
+            chrome::LINE
+        } else {
+            Color::WHITE.alpha(0.)
+        })
+        .child(
+            text(name.to_owned())
+                .font(chrome::BODY)
+                .color(chrome::FG)
+                .grow(1.)
+                .min_w(0.)
+                .truncate(),
+        )
+        .child(
+            text(item.provider.clone())
+                .font(chrome::SMALL)
+                .color(chrome::MUTED)
+                .max_w(106.)
+                .truncate()
+                .align(Align::End),
+        );
+    if selected {
+        row = row.child(chrome::icon(&icons::CHECK, 17., chrome::GREEN));
+    }
+    row.on_press_tx(move |p: &mut Panel, tx| {
+        tx.instant();
+        p.settings.choose(&item)
+    })
 }
 
-pub(super) fn view(s: &Editor) -> El {
+pub(super) fn view(s: &Editor, root: El, i: usize) -> El {
     let picker = &s.picker;
-    let decision = picker.field == Some(DECIDER);
-    let rows = s.matches();
-    let first = picker.cursor / PAGE * PAGE;
-    let white = Color::WHITE;
-    let muted = white.alpha(0.7);
-    let mut menu = el()
-        .key("model-picker")
-        .absolute(66., if decision { 162. } else { 110. })
-        .size(444., 288.)
-        .fill(rune::oklch(0.238, 0.015, 233.))
-        .border(1., white.alpha(0.25))
-        .radius(15.)
-        .modal(true, |p: &mut Panel| p.settings.close_picker())
+    let y = picker.height() - 48.;
+    let fetching = s.running.as_ref().is_some_and(|job| job.fetching);
+    let filter = el()
+        .absolute(18., 58.)
+        .size(300., 36.)
+        .radius(10.)
+        .border(
+            1.,
+            if picker.search.focused {
+                chrome::MUTED
+            } else {
+                Color::WHITE.alpha(0.16)
+            },
+        )
+        .fill(Color::WHITE.alpha(0.06))
+        .child(chrome::icon(&icons::SEARCH, 17., chrome::MUTED).absolute(10., 9.5))
         .child(
-            text_input(&picker.search, TextStyle::new(14., 490.))
+            text_input(&picker.search, chrome::BODY)
                 .key("model-search")
                 .label("Search models")
                 .single_line()
-                .absolute(12., 12.)
-                .size(336., 40.)
-                .px(10.)
-                .py(10.)
-                .radius(9.)
-                .fill(white.alpha(0.07))
-                .border(1., mint())
-                .color(white)
-                .caret(mint(), mint().alpha(0.25))
-                .placeholder(
-                    if decision {
-                        "Search decision models"
-                    } else {
-                        "Search planner models"
-                    },
-                    muted,
-                )
+                .absolute(0., 0.)
+                .size(300., 36.)
+                .pl(35.)
+                .pr(10.)
+                .py(9.)
+                .color(chrome::FG)
+                .placeholder("Search models", chrome::MUTED)
+                .caret(chrome::FG, Color::WHITE.alpha(0.22))
                 .on_edit(|p: &mut Panel| &mut p.settings.picker.search)
-                .on_input_change(|p: &mut Panel, _| p.settings.picker.reset_cursor())
-                .on_input_key(Panel::settings_key),
-        )
-        .child(button("Back", 356., 12., 76., false, |p, tx| {
-            tx.instant();
-            p.settings.close_picker()
-        }));
-    if rows.is_empty() {
-        let hint = if s.running.as_ref().is_some_and(|job| job.fetching) {
-            "Fetching models…"
-        } else if s.catalog.is_none() {
-            "Go back and fetch models, or enter an ID manually."
-        } else {
-            "No matching models. Try a different search."
-        };
-        menu = menu.child(
-            text(hint)
-                .absolute(22., 110.)
-                .w(400.)
-                .font(TextStyle::new(14., 470.))
-                .color(muted),
-        );
-    }
-    for (index, &pair) in rows.iter().enumerate().skip(first).take(PAGE) {
-        let selected = picker.cursor == index;
-        let choice = pair.clone();
-        menu = menu.child(
-            row()
-                .key(format!("model-row-{index}"))
-                .label(format!("{} {}", pair.provider, pair.model))
-                .absolute(12., 61. + 43. * (index - first) as f32)
-                .size(420., 40.)
-                .radius(8.)
-                .px(10.)
-                .gap(12.)
-                .center()
-                .fill(if selected {
-                    mint().alpha(0.15)
-                } else {
-                    white.alpha(0.035)
+                .on_input_change(|p: &mut Panel, tx| {
+                    p.settings.picker.filter();
+                    tx.scroll_to_instant("choices", 0., 0.)
                 })
-                .hover(white.alpha(0.13))
-                .cursor(Cursor::Pointer)
-                .child(
-                    text(pair.provider.clone())
-                        .w(111.)
-                        .truncate()
-                        .font(TextStyle::new(13., 500.))
-                        .color(muted),
-                )
-                .child(
-                    text(pair.model.clone())
-                        .w(276.)
-                        .truncate()
-                        .font(TextStyle::new(14., 560.))
-                        .color(if selected { mint() } else { white }),
-                )
+                .on_input_key(Panel::settings_key),
+        );
+    let choices = if picker.matches.is_empty() {
+        let hint = if fetching {
+            "Fetching models…"
+        } else if s.catalog.is_none() && picker.search.text.is_empty() {
+            "Fetch models or enter one manually"
+        } else {
+            "No matching models"
+        };
+        text(hint)
+            .font(chrome::BODY)
+            .color(chrome::MUTED)
+            .absolute(18., 114.)
+    } else {
+        col()
+            .key("choices")
+            .absolute(10., 104.)
+            .size(316., y - 118.)
+            .scroll(ScrollSpec {
+                stick_bottom: false,
+            })
+            .child(
+                col()
+                    .key("model-rows")
+                    .growth(GrowthSpec::default())
+                    .virtual_rows(
+                        picker.matches.len(),
+                        ROW,
+                        |p: &Panel, idx| p.settings.picker.row_key(idx).into(),
+                        choice,
+                    ),
+            )
+    };
+    root.child(filter)
+        .child(choices)
+        .child(
+            chrome::button("Enter manually", false)
+                .key("manual")
+                .absolute(18., y)
+                .w(111.)
                 .on_press_tx(move |p: &mut Panel, tx| {
                     tx.instant();
-                    p.settings.select(&choice)
+                    p.settings.show(Page::Manual(i));
                 }),
-        );
-    }
-    let count = rows.len();
-    if decision {
-        menu = menu.child(button("No decision", 12., 236., 115., false, |p, tx| {
-            tx.instant();
-            p.settings.select(&Model {
-                provider: String::new(),
-                model: String::new(),
-            });
-        }));
-    }
-    if count > 0 {
-        menu = menu.child(
-            text(format!(
-                "{}–{} of {count}",
-                first + 1,
-                (first + PAGE).min(count)
-            ))
-            .absolute(141., 247.)
-            .font(TextStyle::new(13., 480.))
-            .color(muted),
-        );
-    }
-    if first > 0 {
-        menu = menu.child(button("Prev", 284., 236., 70., false, |p, _| {
-            p.settings.step(-(PAGE as isize))
-        }));
-    }
-    if first + PAGE < count {
-        menu = menu.child(button("Next", 362., 236., 70., false, |p, _| {
-            p.settings.step(PAGE as isize)
-        }));
-    }
-    menu
+        )
+        .child(
+            chrome::tool(
+                if fetching {
+                    "Dismiss fetch"
+                } else {
+                    "Fetch models"
+                },
+                if fetching {
+                    &icons::STOP
+                } else {
+                    &icons::REFRESH
+                },
+            )
+            .key("fetch")
+            .absolute(286., y)
+            .on_press_tx(|p: &mut Panel, tx| p.request(true, tx)),
+        )
 }

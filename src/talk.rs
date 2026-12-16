@@ -1,23 +1,33 @@
 //! Foreground command overlay. Only a deliberately finished eaRS final can become a goal.
+use std::cell::Cell;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::TryRecvError;
 use std::time::{Duration, Instant};
 
 use rune::{
-    App, AppSpec, Color, Cursor, Cx, DisplayTarget, El, Key, KeyEvent, KeyPolicy, OverlayHandle,
-    OverlayInput, OverlayLevel, OverlayOptions, OverlayPlacement, OverlaySpec, RunOptions,
-    ScrollSpec, Tx, WindowSpec, el, oklch, row, text, tok::TextStyle,
+    App, AppSpec, Cx, DisplayTarget, El, Key, KeyEvent, KeyPolicy, OverlayHandle, OverlayInput,
+    OverlayLevel, OverlayOptions, OverlayPlacement, OverlaySpec, RunOptions, TextEdit, Tx,
+    WindowSpec, el, oklch,
 };
 
 use crate::driver::{self, Review, Task};
 use crate::model::{Rect, Services};
 use crate::voice::{LIMIT, Recording, Update};
 
+#[path = "bar.rs"]
+mod bar;
+#[path = "chrome.rs"]
+mod chrome;
+#[path = "icons.rs"]
+mod icons;
+#[cfg(test)]
+#[path = "paint_tests.rs"]
+mod paint_tests;
 #[path = "settings.rs"]
 mod settings;
 
-const SIZE: (f32, f32) = (536., 256.);
+const SIZE: (f32, f32) = (336., 44.);
 const FRAME: Duration = Duration::from_millis(16);
 
 #[derive(Default)]
@@ -39,9 +49,9 @@ struct Panel {
     released: bool,
     focused: bool,
     transcript: String,
-    levels: [f32; 24],
+    level: f32,
     services: Services,
-    draft: String,
+    draft: TextEdit,
     task: Option<Task>,
     progress: String,
     review: Option<Review>,
@@ -51,7 +61,8 @@ struct Panel {
     marker: Option<OverlayHandle<()>>,
     overlay: Option<OverlayHandle<Panel>>,
     settings: settings::Editor,
-    saved: bool,
+    saved: Option<Instant>,
+    requested_height: Cell<f32>,
     visible: Arc<AtomicBool>,
     wake: Option<rune::Waker>,
 }
@@ -80,8 +91,11 @@ impl Panel {
 
     fn clear(&mut self) {
         self.highlight(None);
-        self.reset_size();
+        let mut draft = TextEdit::new("");
+        draft.focused = true;
         *self = Self {
+            draft,
+            requested_height: self.requested_height.clone(),
             overlay: self.overlay.clone(),
             focused: self.focused,
             visible: self.visible.clone(),
@@ -96,11 +110,12 @@ impl Panel {
         if !self.accepts_input()
             || self.task.is_some()
             || self.recording.is_some()
-            || self.draft.trim().is_empty()
+            || self.settings.open
+            || self.draft.text.trim().is_empty()
         {
             return;
         }
-        let goal = std::mem::take(&mut self.draft);
+        let goal = std::mem::take(&mut self.draft.text);
         self.begin(goal, false, tx);
     }
 
@@ -185,7 +200,8 @@ impl Panel {
         if !self.accepts_input()
             || self.recording.is_some()
             || self.task.is_some()
-            || !self.draft.is_empty()
+            || self.settings.open
+            || !self.draft.text.is_empty()
         {
             return;
         }
@@ -216,6 +232,14 @@ impl Panel {
         if self.settings.open {
             return self.settings.poll(tx);
         }
+        if let Some(at) = self.saved {
+            let left = Duration::from_secs(2).saturating_sub(at.elapsed());
+            if left.is_zero() {
+                self.saved = None;
+                return true;
+            }
+            tx.wake_after(left);
+        }
         if self.task.is_some() {
             return self.poll_task(tx);
         }
@@ -245,8 +269,7 @@ impl Panel {
                 }
                 Update::Listening => {}
                 Update::Meter(rms) => {
-                    self.levels.rotate_left(1);
-                    self.levels[23] = (rms.sqrt() * 2.8).min(1.);
+                    self.level = (rms.sqrt() * 2.8).min(1.);
                 }
                 Update::Preview(t) => self.transcript = t,
                 Update::Finishing => {
@@ -295,7 +318,7 @@ impl Panel {
             Key::Escape => {
                 let dismiss = matches!(self.phase, Phase::Idle)
                     && self.task.is_none()
-                    && self.draft.is_empty()
+                    && self.draft.text.is_empty()
                     && self.answer.is_empty();
                 self.clear();
                 if dismiss {
@@ -308,7 +331,7 @@ impl Panel {
             }
             _ if self.recording.is_some() || self.task.is_some() => return true,
             Key::Text(s)
-                if self.draft.is_empty() && s == " " && event.mods == Default::default() =>
+                if self.draft.text.is_empty() && s == " " && event.mods == Default::default() =>
             {
                 if !tx.key_repeat() {
                     self.start(true, tx);
@@ -317,15 +340,16 @@ impl Panel {
             Key::Text(s)
                 if self.focused && !event.mods.ctrl && !event.mods.cmd && !event.mods.alt =>
             {
-                if self.draft.is_empty() {
+                if self.draft.text.is_empty() {
                     self.clear();
                 }
-                if self.draft.len() + s.len() <= 512 && !s.chars().any(char::is_control) {
-                    self.draft.push_str(s);
+                if !s.chars().any(char::is_control) {
+                    self.draft.insert(s);
+                    self.draft.focused = true;
                 }
             }
             Key::Backspace => {
-                self.draft.pop();
+                self.draft.key(event, None);
             }
             Key::Enter if !tx.key_repeat() => self.submit(tx),
             _ => return false,
@@ -346,6 +370,9 @@ impl Panel {
 
     fn focus(&mut self, focused: bool, tx: &mut Tx) {
         self.focused = focused;
+        if focused && !self.settings.open {
+            self.draft.focused = true;
+        }
         if !focused {
             self.highlight(None);
         }
@@ -359,239 +386,23 @@ impl Panel {
     }
 }
 
-#[derive(Clone, Copy)]
-enum Intent {
-    Start,
-    Finish,
-    Stop,
-    Submit,
-    Run(u64, bool),
-    Clear,
-}
-
 fn view(s: &Panel, _: &mut Cx<Panel>) -> El {
-    let bg = oklch(0.177, 0.013, 233.);
-    let white = Color::WHITE;
-    let mint = oklch(0.90, 0.156, 164.);
-    let muted = white.alpha(0.66);
-    // App activation can take keys away. A click to refocus is never a Run.
+    let size = s.size();
+    // Request an AppKit resize only when the visible surface changes height.
+    // Repeated resize calls would wake the overlay on every frame.
+    if let Some(handle) = &s.overlay
+        && s.requested_height.replace(size.1) != size.1
+    {
+        handle.resize(size);
+    }
     if !s.accepts_input() {
-        return el()
-            .fill(bg)
-            .radius(21.)
-            .center()
-            .child(
-                text("Click to resume hyprdrv")
-                    .font(TextStyle::new(19., 550.))
-                    .color(white),
-            )
-            .child(
-                text("Control + Option + Space stops the session")
-                    .font(TextStyle::new(13., 470.))
-                    .color(muted),
-            )
-            .child(
-                el().key("resume")
-                    .absolute(0., 0.)
-                    .size(SIZE.0, SIZE.1)
-                    .on_press::<Panel>(|_| {}),
-            );
+        // App activation can take keys away. A click to refocus is never a Run.
+        return bar::resume();
     }
     if s.settings.open {
         return settings::view(&s.settings);
     }
-    let mut body = String::new();
-    let mut hint = "Hold Space to talk, or type a goal";
-    let mut foot = "Release to submit   ·   Esc cancels";
-    let mut command = ("Mic", Intent::Start);
-    let mut state = if s.saved { "Saved" } else { "Ready" }.to_owned();
-    let mut ink = white;
-    let mut size = 22.;
-    if let Some(review) = &s.review {
-        body = if s.alternate {
-            review.alternate.as_ref().unwrap_or(&review.label)
-        } else {
-            &review.label
-        }
-        .clone();
-        state = "Review".into();
-        hint = if review.alternate.is_some() {
-            "Tab switches calendars"
-        } else {
-            "Check this step before running it"
-        };
-        foot = "Esc stops the task";
-        command = ("Run", Intent::Run(review.id, s.alternate));
-    } else if s.task.is_some() {
-        state = "Working".into();
-        body = s.progress.clone();
-        hint = "Esc stops the task";
-        foot = "";
-        command = ("Stop", Intent::Stop);
-    } else if !s.answer.is_empty() {
-        state = "Result".into();
-        body = s.answer.clone();
-        size = 17.;
-        hint = "Type another goal or press Esc";
-        foot = "";
-        command = ("Clear", Intent::Clear);
-    } else if !s.draft.is_empty() {
-        state = "Goal".into();
-        body = s.draft.clone();
-        hint = "Return submits your goal";
-        foot = "Uses your configured planner";
-        command = ("Ask", Intent::Submit);
-    } else if s.recording.is_some() {
-        state = match s.phase {
-            Phase::Starting => "Connecting".into(),
-            Phase::Live(t) => format!("Listening  0:{:02}", t.elapsed().as_secs().min(LIMIT)),
-            _ => "Finishing".into(),
-        };
-        body = if s.transcript.is_empty() {
-            format!("{state}…")
-        } else {
-            s.transcript.clone()
-        };
-        command = if matches!(s.phase, Phase::Finishing | Phase::Finalized) {
-            ("Cancel", Intent::Stop)
-        } else {
-            ("Finish", Intent::Finish)
-        };
-        hint = if s.held {
-            "Release Space to submit"
-        } else {
-            "Esc cancels and clears"
-        };
-        foot = "eaRS   ·   Only final text goes to the planner";
-    } else {
-        match s.phase {
-            Phase::Idle => {
-                body = "What can I do for you?".into();
-                size = 26.;
-            }
-            Phase::Error(e) => {
-                body = e.into();
-                state = "Stopped".into();
-                ink = oklch(0.83, 0.13, 69.);
-                size = 17.;
-                command = ("Clear", Intent::Clear);
-            }
-            _ => {}
-        }
-    }
-    if s.task.is_some() && !s.transcript.is_empty() {
-        foot = &s.transcript;
-    }
-    let (label, intent) = command;
-    let mut root = el()
-        .fill(bg)
-        .radius(21.)
-        .border(1., white.alpha(0.14))
-        .on_key_up(Panel::release)
-        .child(
-            text("hyprdrv")
-                .absolute(26., 16.)
-                .font(TextStyle::new(17., 680.))
-                .color(mint),
-        )
-        .child(
-            text("Ctrl  +  Option  +  Space")
-                .absolute(118., 19.)
-                .font(TextStyle::new(12., 500.))
-                .color(muted),
-        )
-        .child(
-            row()
-                .absolute(if s.can_configure() { 295. } else { 353. }, 13.)
-                .size(if s.can_configure() { 103. } else { 153. }, 26.)
-                .center()
-                .gap(8.)
-                .child(el().size(7., 7.).radius(4.).fill(mint))
-                .child(
-                    text(state)
-                        .key("status")
-                        .font(TextStyle::new(13., 540.))
-                        .color(white),
-                ),
-        )
-        .child(
-            el().absolute(26., 52.)
-                .size(484., 1.)
-                .fill(white.alpha(0.13)),
-        )
-        .child(
-            el().key("words")
-                .absolute(26., 65.)
-                .size(484., 91.)
-                .scroll(ScrollSpec {
-                    stick_bottom: s.answer.is_empty() && s.review.is_none(),
-                })
-                .child(
-                    text(body)
-                        .key("transcript")
-                        .w(472.)
-                        .wrap_anywhere()
-                        .font(TextStyle::new(size, 510.))
-                        .color(ink),
-                ),
-        )
-        .child(
-            text(hint)
-                .absolute(26., 176.)
-                .font(TextStyle::new(14., 520.))
-                .color(white),
-        )
-        .child(
-            text(foot.to_owned())
-                .w(348.)
-                .truncate()
-                .absolute(26., 204.)
-                .font(TextStyle::new(13., 480.))
-                .color(muted),
-        );
-    if s.can_configure() {
-        root = root.child(settings::entry());
-    }
-    if matches!(s.phase, Phase::Live(_)) {
-        for (i, level) in s.levels.iter().enumerate() {
-            let h = 3. + level * 17.;
-            root = root.child(
-                el().absolute(269. + i as f32 * 3.4, 26. - h / 2.)
-                    .size(2., h)
-                    .radius(1.)
-                    .fill(mint),
-            );
-        }
-    }
-    let key = if let Intent::Run(id, alt) = intent {
-        format!("review-{id}-{alt}")
-    } else {
-        label.to_string()
-    };
-    root.child(
-        row()
-            .key(key)
-            .label(label)
-            .absolute(392., 171.)
-            .size(118., 50.)
-            .radius(25.)
-            .center()
-            .gap(9.)
-            .fill(mint)
-            .hover(white)
-            .cursor(Cursor::Pointer)
-            .child(text(label).font(TextStyle::new(16., 640.)).color(bg))
-            .on_press_tx(move |s: &mut Panel, tx| {
-                tx.instant();
-                match intent {
-                    Intent::Start => s.start(false, tx),
-                    Intent::Finish => s.finish(),
-                    Intent::Stop | Intent::Clear => s.clear(),
-                    Intent::Submit => s.submit(tx),
-                    Intent::Run(id, alt) => s.confirm(id, alt, tx),
-                }
-            }),
-    )
+    bar::view(s, size.1).on_key_up(Panel::release)
 }
 
 pub fn run(services: Services) -> Result<(), String> {
@@ -688,6 +499,105 @@ mod tests {
         }
     }
 
+    fn ready() -> Panel {
+        let mut p = Panel {
+            focused: true,
+            visible: Arc::new(AtomicBool::new(true)),
+            ..Default::default()
+        };
+        p.clear();
+        p
+    }
+
+    fn runtime(panel: Panel) -> Runtime<Panel> {
+        let size = panel.size();
+        let mut rt = Runtime::new(panel, view, size, Env::new(true, 2.));
+        rt.on_key = Some(Panel::key);
+        rt.frame(0.);
+        rt
+    }
+
+    #[test]
+    fn editor_keeps_spaces_and_paste_until_the_user_submits() {
+        let mut rt = runtime(ready());
+        for key in ["open", " ", "safari"] {
+            rt.key(event(Key::Text(key.into())));
+            rt.frame(0.016);
+        }
+        assert_eq!(rt.state.draft.text, "open safari");
+        assert!(rt.state.recording.is_none());
+        assert_eq!(rt.state.size(), SIZE);
+        rt.key(event(Key::Escape));
+        rt.frame(0.016);
+        assert!(rt.state.accepts_input());
+        assert!(rt.state.draft.text.is_empty());
+        rt.paste("open Safari");
+        rt.frame(0.016);
+        assert_eq!(rt.state.draft.text, "open Safari");
+        assert!(rt.state.task.is_none());
+        rt.key(event(Key::Enter));
+        rt.frame(0.016);
+        assert!(rt.state.task.is_some());
+        rt.key(event(Key::Escape));
+        rt.frame(0.016);
+        assert!(rt.state.task.is_none());
+    }
+
+    #[test]
+    fn review_only_the_displayed_source_can_be_confirmed() {
+        let (task, approvals) = Task::synthetic();
+        let mut rt = runtime(Panel {
+            review: Some(Review {
+                id: 76,
+                label: "First".into(),
+                alternate: Some("Other".into()),
+                point: None,
+            }),
+            task: Some(task),
+            ..ready()
+        });
+        let h = rt.state.size().1;
+        assert!(h > SIZE.1);
+        rt.key(event(Key::Tab));
+        rt.frame(0.016);
+        assert!(rt.state.alternate);
+        rt.state.confirm(76, false, &mut Tx::default());
+        rt.key(event(Key::Enter));
+        rt.frame(0.016);
+        assert_eq!(approvals.try_recv(), Err(TryRecvError::Empty));
+        rt.pointer_down(260., h / 2.);
+        rt.pointer_up(260., h / 2.);
+        rt.frame(0.016);
+        assert_eq!(approvals.try_recv(), Ok((76, true)));
+        assert_eq!(rt.state.size(), SIZE);
+        assert!(rt.state.review.is_none());
+        rt.state.confirm(76, true, &mut Tx::default());
+        assert_eq!(approvals.try_recv(), Err(TryRecvError::Empty));
+    }
+
+    #[test]
+    fn long_proposals_and_results_expand_within_a_bounded_height() {
+        let mut p = ready();
+        assert_eq!(p.size(), (336., 44.));
+        p.review = Some(Review {
+            id: 1,
+            label: "Open Safari".into(),
+            alternate: None,
+            point: None,
+        });
+        assert_eq!(p.size(), SIZE);
+        let label = "Share visible controls in Example Browser with the configured model via EAVS?";
+        p.review.as_mut().unwrap().label = label.into();
+        assert!(p.size().1 > SIZE.1 && p.size().1 < 240.);
+        p.review.as_mut().unwrap().label = "w".repeat(1024);
+        assert_eq!(p.size().1, 240.);
+        p.clear();
+        p.answer = "Meeting title\n".repeat(256);
+        assert_eq!(p.size().1, 300.);
+        p.clear();
+        assert_eq!(p.size(), SIZE);
+    }
+
     #[test]
     fn typed_goal_proposes_no_effect_then_escape_cancels() {
         let mut panel = Panel {
@@ -699,7 +609,7 @@ mod tests {
         for c in "open Safari".chars() {
             panel.key(&event(Key::Text(c.to_string())), &mut tx);
         }
-        assert_eq!(panel.draft, "open Safari");
+        assert_eq!(panel.draft.text, "open Safari");
         panel.key(&event(Key::Enter), &mut tx);
         let deadline = Instant::now() + Duration::from_secs(2);
         while panel.review.is_none() && Instant::now() < deadline {
@@ -741,7 +651,7 @@ mod tests {
         ] {
             assert!(!panel.key(&event(key), &mut tx));
         }
-        assert!(panel.draft.is_empty() && panel.task.is_none() && panel.recording.is_none());
+        assert!(panel.draft.text.is_empty() && panel.task.is_none() && panel.recording.is_none());
     }
 
     fn active() -> (Runtime<Panel>, Receiver<Instant>, Sender<Update>) {
@@ -802,8 +712,8 @@ mod tests {
             assert!(signal.try_recv().is_ok());
             tx.send(Update::Done(Ok("Open Safari".into()))).unwrap();
             if click {
-                rt.pointer_down(440., 190.);
-                rt.pointer_up(440., 190.);
+                rt.pointer_down(314., 22.);
+                rt.pointer_up(314., 22.);
             } else {
                 rt.key(event(Key::Escape));
             }
@@ -841,8 +751,8 @@ mod tests {
     fn finish_click_stops_recording_and_failure_removes_preview() {
         let (mut rt, signal, tx) = active();
         rt.state.held = false;
-        rt.pointer_down(440., 190.);
-        rt.pointer_up(440., 190.);
+        rt.pointer_down(314., 22.);
+        rt.pointer_up(314., 22.);
         rt.frame(0.032);
         assert!(signal.try_recv().is_ok());
         tx.send(Update::Preview("discard".into())).unwrap();

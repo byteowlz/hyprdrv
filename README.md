@@ -61,21 +61,24 @@ A score of 0.85 is a provisional routing threshold, never permission to act.
 
 ### Configure EAVS
 
-Open **Settings** from the idle panel or press **Command + ,**.
+Click the gear in the command bar or press **Command + ,** while idle.
 
-1. Enter your HTTPS gateway origin, without a path. Leave it empty for a
-   local EAVS installation. Paste a scoped virtual key into **Virtual key**.
-2. Click **Fetch models**. This reads the key-filtered EAVS catalog without
-   sending a goal. Open either dropdown to search by provider or model.
-   **Down** from a model field opens the list. Use the arrow keys to browse,
-   **Return** to choose, and **Esc** to go back.
-3. Choose a chat planner and, optionally, a System One decision model.
-   Selecting a model fills both fields. The gateway may omit working routes
-   from its catalog. You can still enter the provider and physical model ID
-   manually. **No decision** clears both decision fields.
-4. **Test connection** tries the draft using a fixed question. **Save**
-   or **Command + S** applies the changes to the next goal. **Cancel** or
-   **Esc** discards edits. An already-submitted request can still finish.
+1. Open **Connection**. It opens automatically on first use. Enter your
+   HTTPS gateway origin without a path, or leave it empty for local EAVS.
+   Paste a scoped virtual key and click **Done**.
+2. Choose **Fetch models** to read the key-filtered catalog without sending
+   a goal. Open **Planner** or **Decision** and search by model or provider.
+   Use the arrow keys to browse and **Return** to choose.
+3. Pick a chat planner and optionally a System One decision model. Use **Off**
+   to disable the decision model. Saved routes stay selectable when the
+   gateway omits them. **Enter manually** takes a provider and a model ID.
+4. To check the draft, open **Connection** and click **Test connection**.
+   This sends a fixed question to the selected models and reports latency.
+   Click **Done** to return. **Save** or **Command + S** on the main settings
+   sheet applies the changes to the next goal.
+
+Use **Esc** or the back arrow to leave a picker or undo edits on a subpage.
+The close button discards the whole draft. A submitted request can still finish.
 
 Settings writes a private, user-only TOML file at
 `$XDG_CONFIG_HOME/hyprdrv/eavs.toml` (defaults to
@@ -171,4 +174,13 @@ accessing your desktop, microphone or accounts. The last two checks verify
 eaRS negotiation and shortcut registration. They do not prove live
 microphone capture, calendar access or desktop control.
 
-[MIT license](LICENSE)
+To render the command bar and settings offscreen with synthetic data, run
+the following from the repository root on a Mac with Metal.
+
+```sh
+mkdir -p target/renders
+HYPRDRV_RENDER_DIR="$PWD/target/renders" cargo test --locked --lib talk:: -- --ignored --test-threads=1
+```
+
+The application code uses the [MIT license](LICENSE). The embedded Google
+Material Symbols Sharp vectors use the [Apache 2.0 license](src/material-symbols-Apache-2.0.txt).

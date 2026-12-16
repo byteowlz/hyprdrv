@@ -9,6 +9,8 @@ app: build
     mkdir -p target/hyprdrv.app/Contents/MacOS
     cp Info.plist target/hyprdrv.app/Contents/Info.plist
     cp "${CARGO_TARGET_DIR:-target}/debug/hyprdrv" target/hyprdrv.app/Contents/MacOS/hyprdrv
+    mkdir -p target/hyprdrv.app/Contents/Resources
+    cp src/material-symbols-Apache-2.0.txt target/hyprdrv.app/Contents/Resources/
     codesign --force --sign - target/hyprdrv.app
     codesign --verify --strict target/hyprdrv.app
 

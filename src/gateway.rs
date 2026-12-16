@@ -267,7 +267,7 @@ impl Gateway {
         match response.status().as_u16() {
             200 => {}
             401 | 403 => return Err("EAVS denied this route. Check the hyprdrv key."),
-            404 => return Err("Check the gateway URL and provider names."),
+            404 => return Err(missing_route(response)),
             300..=399 => return Err("EAVS redirected the request. Enter the final HTTPS URL."),
             429 => return Err("EAVS rate limit reached."),
             _ => return Err(UNAVAILABLE),
@@ -281,6 +281,16 @@ impl Gateway {
             return Err("EAVS reply too large.");
         }
         serde_json::from_slice(&bytes).map_err(|_| UNAVAILABLE)
+    }
+}
+
+// Do not display server-provided error messages. They may contain private
+// upstream URLs, model names or instructions meant for the gateway operator.
+fn missing_route(response: impl Read) -> &'static str {
+    let code = serde_json::from_reader::<_, serde_json::Value>(response.take(8192));
+    match code {
+        Ok(body) if body["error"]["code"] == "model_unavailable" => "Model unavailable.",
+        _ => "Check the gateway URL and provider names.",
     }
 }
 
@@ -348,6 +358,19 @@ pub fn check() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn unavailable_models_are_distinct_from_unknown_routes() {
+        let reply = br#"{"error":{"code":"model_unavailable","message":"private host"}}"#;
+        assert_eq!(missing_route(reply.as_slice()), "Model unavailable.");
+        let other = br#"{"error":{"message":"model_unavailable"}}"#;
+        for body in [other.as_slice(), b"Not found", &[b' '; 8193]] {
+            assert_eq!(
+                missing_route(body),
+                "Check the gateway URL and provider names."
+            );
+        }
+    }
+
     #[test]
     fn restrict_remote_to_a_single_https_origin() {
         for input in [

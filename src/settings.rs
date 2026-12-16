@@ -4,12 +4,9 @@ use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
 
-use rune::{
-    Color, Cursor, El, Key, KeyEvent, TextEdit, Tx, el, oklch, row, text, text_input,
-    tok::TextStyle,
-};
+use rune::{Align, Color, El, Key, KeyEvent, TextEdit, Tx, text, text_input};
 
-use super::{Panel, SIZE};
+use super::{Panel, chrome, icons};
 use crate::catalog::Catalog;
 use crate::gateway::{self, Gateway};
 use crate::preferences::{self, Preferences};
@@ -17,7 +14,7 @@ use crate::preferences::{self, Preferences};
 #[path = "picker.rs"]
 mod picker;
 
-pub(super) const SIZE_SETTINGS: (f32, f32) = (536., 470.);
+pub(super) const SIZE_SETTINGS: (f32, f32) = (336., 250.);
 const URL: usize = 0;
 const KEY: usize = 1;
 const PROVIDER: usize = 2;
@@ -25,9 +22,47 @@ const MODEL: usize = 3;
 const DECIDER: usize = 4;
 const DECISION: usize = 5;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Page {
+    #[default]
+    Settings,
+    Connection,
+    Models(usize),
+    Manual(usize),
+}
+
+impl Page {
+    fn fields(self) -> Option<usize> {
+        match self {
+            Self::Connection => Some(URL),
+            Self::Manual(i) => Some(i),
+            _ => None,
+        }
+    }
+}
+
 enum Reply {
-    Connected(String),
+    Tested(Vec<gateway::Probe>),
     Models(Catalog),
+}
+
+fn probe_summary(probes: Vec<gateway::Probe>) -> Result<String, String> {
+    let mut lines = Vec::new();
+    let mut failed = false;
+    for probe in probes {
+        match probe.result {
+            Ok(_) => lines.push(format!("{} {} ms", probe.name, probe.ms)),
+            Err(reason) => {
+                failed = true;
+                lines.push(format!("{} — {reason}", probe.name));
+            }
+        }
+    }
+    if failed {
+        Err(lines.join("\n"))
+    } else {
+        Ok(format!("Connected   ·   {}", lines.join("   ·   ")))
+    }
 }
 
 struct Job {
@@ -42,11 +77,13 @@ pub(super) struct Editor {
     root: PathBuf,
     original: Option<Preferences>,
     fields: [TextEdit; 6],
+    page: Page,
+    previous: Option<[TextEdit; 2]>,
     load_error: Option<&'static str>,
     running: Option<Job>,
     catalog: Option<Catalog>,
     picker: picker::Picker,
-    message: Option<Result<String, &'static str>>,
+    message: Option<Result<String, String>>,
 }
 
 impl Editor {
@@ -64,7 +101,7 @@ impl Editor {
     fn from_profile(root: PathBuf, original: Option<Preferences>) -> Self {
         let empty = Preferences::default();
         let p = original.as_ref().unwrap_or(&empty);
-        let mut fields = [
+        let fields = [
             TextEdit::new(&p.base_url),
             TextEdit::new("").secure(),
             TextEdit::new(&p.provider),
@@ -72,14 +109,115 @@ impl Editor {
             TextEdit::new(&p.decision_provider),
             TextEdit::new(&p.decision_model),
         ];
-        fields[URL].focused = true;
-        Self {
+        let mut s = Self {
             root,
             original,
             fields,
             open: true,
             ..Self::default()
+        };
+        if s.original.is_none() {
+            s.show(Page::Connection);
         }
+        s
+    }
+
+    fn show(&mut self, page: Page) {
+        self.page = page;
+        self.message = None;
+        self.picker = picker::Picker::default();
+        for field in &mut self.fields {
+            field.focused = false;
+        }
+        self.previous = page.fields().map(|i| {
+            let previous = [self.fields[i].clone(), self.fields[i + 1].clone()];
+            self.fields[i].focused = true;
+            previous
+        });
+        if let Page::Models(i) = page {
+            self.picker.search.focused = true;
+            self.populate(i);
+        }
+    }
+
+    fn back(&mut self) {
+        if let Some(i) = self.page.fields()
+            && let Some([a, b]) = self.previous.take()
+        {
+            self.fields[i] = a;
+            self.fields[i + 1] = b;
+        }
+        let target = match self.page {
+            Page::Manual(i) => Page::Models(i),
+            _ => Page::Settings,
+        };
+        self.changed();
+        self.show(target);
+    }
+
+    fn done(&mut self) -> Result<(), &'static str> {
+        match self.page {
+            Page::Connection => {
+                self.connection()?;
+            }
+            Page::Manual(i) => {
+                let provider = self.fields[i].text.trim();
+                let model = self.fields[i + 1].text.trim();
+                if provider.is_empty()
+                    || provider.len() > 120
+                    || !provider
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+                {
+                    return Err("Enter a valid provider.");
+                }
+                if model.is_empty() || model.len() > 120 || model.chars().any(char::is_control) {
+                    return Err("Enter a valid model ID.");
+                }
+            }
+            _ => return Ok(()),
+        }
+        self.show(Page::Settings);
+        Ok(())
+    }
+
+    fn status(&self) -> Option<(&str, Color)> {
+        if let Some(error) = self.load_error {
+            return Some((error, chrome::ERROR));
+        }
+        if let Some(job) = &self.running {
+            return Some((
+                if job.fetching {
+                    "Fetching models…"
+                } else {
+                    "Testing connection…"
+                },
+                chrome::MUTED,
+            ));
+        }
+        self.message.as_ref().map(|m| match m {
+            Ok(msg) => (msg.as_str(), chrome::MUTED),
+            Err(msg) => (msg.as_str(), chrome::ERROR),
+        })
+    }
+
+    fn content_height(&self) -> f32 {
+        if matches!(self.page, Page::Models(_)) {
+            self.picker.height()
+        } else {
+            SIZE_SETTINGS.1
+        }
+    }
+
+    pub(super) fn height(&self) -> f32 {
+        self.content_height()
+            + match self.status() {
+                None => 0.,
+                Some((note, _)) => {
+                    let rows: usize = note.lines().map(|line| line.len().div_ceil(40)).sum();
+                    10. + 18. * rows as f32
+                }
+            }
     }
 
     fn destination_changed(&self) -> bool {
@@ -160,17 +298,8 @@ impl Editor {
                     let _ = send.send(Gateway::fetch_models(&root, &p).map(Reply::Models));
                     return;
                 }
-                let result = Gateway::connect(&root, p).and_then(|api| {
-                    let mut summary = Vec::new();
-                    for probe in api.probe(stopped) {
-                        probe.result?;
-                        summary.push(format!("{} {} ms", probe.name, probe.ms));
-                    }
-                    Ok(Reply::Connected(format!(
-                        "Connected   ·   {}",
-                        summary.join("   ·   ")
-                    )))
-                });
+                let result =
+                    Gateway::connect(&root, p).map(|api| Reply::Tested(api.probe(stopped)));
                 let _ = send.send(result);
             })
             .map_err(|_| "Could not start the gateway request.")?;
@@ -197,19 +326,19 @@ impl Editor {
             }
         };
         self.running = None;
-        self.message = Some(result.map(|reply| match reply {
-            Reply::Connected(summary) => summary,
+        self.message = Some(result.map_err(str::to_owned).and_then(|reply| match reply {
+            Reply::Tested(probes) => probe_summary(probes),
             Reply::Models(catalog) => {
                 let planners = catalog.planners.len();
                 let decisions = catalog.decisions.len();
-                let summary = if decisions == 0 {
-                    format!("Planner models · {planners}     Decision models · 0     Manual entry available")
-                } else {
-                    format!("Available models    Planner · {planners}    Decision · {decisions}")
-                };
                 self.catalog = Some(catalog);
-                self.picker.reset_cursor();
-                summary
+                if let Page::Models(i) = self.page {
+                    self.populate(i);
+                    tx.scroll_to_instant("choices", 0., 0.);
+                }
+                let unit = if decisions == 1 { "model" } else { "models" };
+                let role = if planners == 1 { "planner" } else { "planners" };
+                Ok(format!("{planners} {role} · {decisions} decision {unit}"))
             }
         }));
         true
@@ -226,7 +355,7 @@ impl Panel {
             && !self.settings.open
             && self.recording.is_none()
             && self.task.is_none()
-            && self.draft.is_empty()
+            && self.draft.text.is_empty()
     }
 
     pub(super) fn configure(&mut self, tx: &mut Tx) {
@@ -235,40 +364,44 @@ impl Panel {
         }
         self.clear();
         self.settings = Editor::load();
-        if let Some(overlay) = &self.overlay {
-            overlay.resize(SIZE_SETTINGS);
+        tx.instant();
+    }
+
+    fn settings_back(&mut self, tx: &mut Tx) {
+        if self.settings.page == Page::Settings {
+            self.clear();
+        } else {
+            self.settings.back();
         }
         tx.instant();
     }
 
-    pub(super) fn reset_size(&self) {
-        if self.settings.open
-            && let Some(overlay) = &self.overlay
-        {
-            overlay.resize(SIZE);
+    fn settings_done(&mut self, tx: &mut Tx) {
+        if let Err(error) = self.settings.done() {
+            self.settings.message = Some(Err(error.into()));
         }
+        tx.instant();
     }
 
     pub(super) fn settings_key(&mut self, event: &KeyEvent, tx: &mut Tx) -> bool {
-        if self.settings.picker.open() && event.key != Key::Command('q') {
-            return self.picker_key(event, tx);
+        if !self.accepts_input() || !self.settings.open {
+            return false;
         }
         match event.key {
-            Key::Escape => {
-                self.clear();
-                tx.instant();
-            }
+            Key::Escape if !tx.key_repeat() => self.settings_back(tx),
+            Key::Escape => (),
             Key::Command('q') => {
                 self.clear();
                 tx.quit();
             }
-            Key::Command('s') if !tx.key_repeat() => self.apply_settings(tx),
-            Key::Down if !tx.key_repeat() => {
-                let Some(i) = (PROVIDER..=DECISION).find(|&i| self.settings.fields[i].focused)
-                else {
-                    return false;
-                };
-                self.open_picker(if i <= MODEL { PROVIDER } else { DECIDER }, tx);
+            Key::Command('s') if !tx.key_repeat() && self.settings.page == Page::Settings => {
+                self.apply_settings(tx)
+            }
+            Key::Enter if !tx.key_repeat() && self.settings.page.fields().is_some() => {
+                self.settings_done(tx)
+            }
+            _ if matches!(self.settings.page, Page::Models(_)) => {
+                return self.picker_key(event, tx);
             }
             _ => return false,
         }
@@ -283,9 +416,10 @@ impl Panel {
         match self.settings.save() {
             Ok(()) => {
                 self.clear();
-                self.saved = true;
+                self.saved = Some(std::time::Instant::now());
+                tx.wake_after(std::time::Duration::from_secs(2));
             }
-            Err(reason) => self.settings.message = Some(Err(reason)),
+            Err(reason) => self.settings.message = Some(Err(reason.into())),
         }
     }
 
@@ -304,288 +438,231 @@ impl Panel {
         } else {
             self.settings.changed();
             if let Err(e) = self.settings.run(fetching, tx) {
-                self.settings.message = Some(Err(e));
+                self.settings.message = Some(Err(e.into()));
             }
         }
     }
 }
 
-fn mint() -> Color {
-    oklch(0.90, 0.156, 164.)
-}
-fn bg() -> Color {
-    oklch(0.177, 0.013, 233.)
+fn option(page: Page, label: &'static str, glyph: &'static rune::Icon, value: &str, y: f32) -> El {
+    chrome::interactive(label)
+        .key(label)
+        .absolute(10., y)
+        .size(316., 44.)
+        .px(8.)
+        .gap(9.)
+        .items_center()
+        .radius(10.)
+        .child(chrome::icon(glyph, 17., chrome::MUTED))
+        .child(text(label).font(chrome::BODY).color(chrome::FG))
+        .child(
+            text(value.to_owned())
+                .font(chrome::SMALL)
+                .color(chrome::MUTED)
+                .grow(1.)
+                .min_w(0.)
+                .align(Align::End)
+                .truncate(),
+        )
+        .child(chrome::icon(&icons::FORWARD, 14., chrome::MUTED))
+        .on_press_tx(move |p: &mut Panel, tx| {
+            tx.instant();
+            p.settings.show(page)
+        })
 }
 
-pub(super) fn entry() -> El {
-    let mut symbol = el().size(16., 16.);
-    for (x, y) in [(4., 3.), (11., 8.), (6., 13.)] {
-        symbol = symbol
+fn settings(s: &Editor, root: El) -> El {
+    let planner = s.fields[MODEL].text.trim();
+    let decision = s.fields[DECISION].text.trim();
+    let fetching = s.running.as_ref().is_some_and(|job| job.fetching);
+    let fetch = if fetching { "Dismiss" } else { "Fetch models" };
+    root.child(option(
+        Page::Models(PROVIDER),
+        "Planner",
+        &icons::SESSIONS,
+        if planner.is_empty() {
+            "Choose"
+        } else {
+            planner
+        },
+        56.,
+    ))
+    .child(option(
+        Page::Models(DECIDER),
+        "Decision",
+        &icons::BRANCH,
+        if decision.is_empty() { "Off" } else { decision },
+        100.,
+    ))
+    .child(option(
+        Page::Connection,
+        "Connection",
+        &icons::LINK,
+        "EAVS",
+        144.,
+    ))
+    .child(
+        chrome::interactive(fetch)
+            .key("fetch")
+            .absolute(18., 202.)
+            .size(127., 32.)
+            .center()
+            .gap(7.)
+            .radius(16.)
+            .fill(Color::WHITE.alpha(0.06))
+            .child(chrome::icon(
+                if fetching {
+                    &icons::STOP
+                } else {
+                    &icons::REFRESH
+                },
+                17.,
+                chrome::FG,
+            ))
+            .child(text(fetch).font(chrome::SMALL).color(chrome::FG))
+            .on_press_tx(|p: &mut Panel, tx| p.request(true, tx)),
+    )
+    .child(
+        chrome::button("Save", true)
+            .key("save")
+            .absolute(264., 202.)
+            .w(54.)
+            .on_press_tx(Panel::apply_settings),
+    )
+}
+
+fn edit(s: &Editor, mut root: El, first: usize) -> El {
+    let fields = if first == URL {
+        let saved = s.original.is_some() && !s.destination_changed();
+        let testing = s.running.as_ref().is_some_and(|job| !job.fetching);
+        root = root.child(
+            chrome::button(
+                if testing {
+                    "Stop test"
+                } else {
+                    "Test connection"
+                },
+                false,
+            )
+            .key("test")
+            .absolute(18., 202.)
+            .w(122.)
+            .on_press_tx(|p: &mut Panel, tx| p.request(false, tx)),
+        );
+        [
+            ("Gateway URL", "Leave blank for local EAVS"),
+            (
+                "Virtual key",
+                if saved {
+                    "Saved key · Enter to replace"
+                } else {
+                    "Paste a scoped virtual key"
+                },
+            ),
+        ]
+    } else {
+        [("Provider", "Provider name"), ("Model ID", "Model ID")]
+    };
+    for (offset, (label, placeholder)) in fields.into_iter().enumerate() {
+        let i = first + offset;
+        let y = 58. + offset as f32 * 70.;
+        let field = &s.fields[i];
+        root = root
             .child(
-                el().absolute(0., y - 0.7)
-                    .size(16., 1.4)
-                    .radius(0.7)
-                    .fill(Color::WHITE.alpha(0.78)),
+                text(label)
+                    .absolute(18., y)
+                    .font(chrome::SMALL)
+                    .color(chrome::MUTED),
             )
             .child(
-                el().absolute(x - 2., y - 2.)
-                    .size(4., 4.)
-                    .radius(2.)
-                    .fill(Color::WHITE),
+                text_input(field, chrome::BODY)
+                    .key(format!("field-{i}"))
+                    .label(label)
+                    .single_line()
+                    .absolute(18., y + 22.)
+                    .size(300., 36.)
+                    .px(10.)
+                    .py(9.)
+                    .radius(10.)
+                    .fill(Color::WHITE.alpha(0.06))
+                    .border(
+                        1.,
+                        if field.focused {
+                            chrome::MUTED
+                        } else {
+                            Color::WHITE.alpha(0.16)
+                        },
+                    )
+                    .color(chrome::FG)
+                    .placeholder(placeholder, chrome::MUTED)
+                    .caret(chrome::FG, Color::WHITE.alpha(0.22))
+                    .on_edit(move |p: &mut Panel| &mut p.settings.fields[i])
+                    .on_input_change(move |p: &mut Panel, _| p.settings.edited(i))
+                    .on_input_key(Panel::settings_key),
             );
     }
-    row()
-        .key("settings")
-        .label("Settings")
-        .absolute(406., 10.)
-        .size(104., 32.)
-        .center()
-        .gap(8.)
-        .fill(Color::WHITE.alpha(0.075))
-        .hover(Color::WHITE.alpha(0.15))
-        .radius(9.)
-        .cursor(Cursor::Pointer)
-        .child(symbol)
-        .child(
-            text("Settings")
-                .font(TextStyle::new(13., 560.))
-                .color(Color::WHITE),
-        )
-        .on_press_tx(Panel::configure)
-}
-
-fn field(
-    s: &Editor,
-    index: usize,
-    label: &'static str,
-    placeholder: &str,
-    x: f32,
-    y: f32,
-    width: f32,
-) -> El {
-    let edit = &s.fields[index];
-    text_input(edit, TextStyle::new(14., 490.))
-        .key(format!("field-{index}"))
-        .label(label)
-        .single_line()
-        .absolute(x, y)
-        .size(width, 40.)
-        .px(11.)
-        .py(10.)
-        .radius(9.)
-        .fill(Color::WHITE.alpha(0.07))
-        .border(
-            1.,
-            if edit.focused {
-                mint()
-            } else {
-                Color::WHITE.alpha(0.16)
-            },
-        )
-        .focus_ring(1., 0., mint())
-        .color(Color::WHITE)
-        .placeholder(placeholder, Color::WHITE.alpha(0.58))
-        .caret(mint(), mint().alpha(0.25))
-        .on_edit(move |p: &mut Panel| &mut p.settings.fields[index])
-        .on_input_change(move |p: &mut Panel, _| p.settings.edited(index))
-        .on_input_key(Panel::settings_key)
-}
-
-fn caption(label: &str, x: f32, y: f32) -> El {
-    text(label.to_owned())
-        .absolute(x, y)
-        .font(TextStyle::new(14., 550.))
-        .color(Color::WHITE.alpha(0.87))
-}
-
-fn button(
-    label: &'static str,
-    x: f32,
-    y: f32,
-    width: f32,
-    primary: bool,
-    action: impl Fn(&mut Panel, &mut Tx) + 'static,
-) -> El {
-    let white = Color::WHITE;
-    row()
-        .absolute(x, y)
-        .size(width, 40.)
-        .center()
-        .key(label)
-        .label(label)
-        .radius(11.)
-        .cursor(Cursor::Pointer)
-        .fill(if primary { mint() } else { white.alpha(0.075) })
-        .hover(if primary { white } else { white.alpha(0.16) })
-        .focusable(true)
-        .focus_ring(1.5, 2., mint())
-        .on_key(|_: &mut Panel, _, _| false)
-        .child(
-            text(label)
-                .font(TextStyle::new(14., 620.))
-                .color(if primary { bg() } else { white }),
-        )
-        .on_press_tx(action)
+    root.child(
+        chrome::button("Done", true)
+            .key("done")
+            .absolute(258., 202.)
+            .w(60.)
+            .on_press_tx(Panel::settings_done),
+    )
 }
 
 pub(super) fn view(s: &Editor) -> El {
-    let white = Color::WHITE;
-    let muted = white.alpha(0.67);
-    let muted_font = TextStyle::new(13., 470.);
-    let line = |y| el().absolute(26., y).size(484., 1.).fill(white.alpha(0.13));
-    let key_hint = if s.original.is_none() || s.destination_changed() {
-        "Paste a scoped virtual key"
-    } else {
-        "Saved key  ·  Enter a new key to replace"
+    let title = match s.page {
+        Page::Settings => "Settings",
+        Page::Connection => "Connection",
+        Page::Models(PROVIDER) | Page::Manual(PROVIDER) => "Planner",
+        Page::Models(_) | Page::Manual(_) => "Decision",
     };
-    let fetching = s.running.as_ref().is_some_and(|job| job.fetching);
-    let (status, ink) = match (s.load_error, s.running.is_some(), &s.message) {
-        (Some(e), _, _) => (e, oklch(0.84, 0.13, 55.)),
-        (_, _, Some(Err(e))) => (*e, oklch(0.84, 0.13, 55.)),
-        (_, true, _) if fetching => ("Fetching models from EAVS…", muted),
-        (_, true, _) => ("Testing the configured models…", muted),
-        (_, _, Some(Ok(summary))) => (summary.as_str(), mint()),
-        _ => (
-            "Fetch with just a URL and key. Test sends a fixed question.",
-            muted,
-        ),
-    };
-    let form = el()
-        .fill(bg())
-        .radius(21.)
-        .border(1., white.alpha(0.14))
-        .child(
-            text("EAVS settings")
-                .absolute(26., 20.)
-                .font(TextStyle::new(23., 650.))
-                .color(white),
-        )
-        .child(line(63.))
-        .child(caption("Gateway URL", 26., 92.))
-        .child(field(
-            s,
-            URL,
-            "Gateway URL",
-            "Leave blank for local EAVS",
-            144.,
-            80.,
-            366.,
-        ))
-        .child(caption("Virtual key", 26., 144.))
-        .child(field(s, KEY, "Virtual key", key_hint, 144., 132., 366.))
-        .child(button(
-            if fetching {
-                "Dismiss fetch"
-            } else if s.catalog.is_some() {
-                "Refresh models"
-            } else {
-                "Fetch models"
-            },
-            366.,
-            12.,
-            144.,
-            false,
-            |p, tx| p.request(true, tx),
-        ))
-        .child(line(192.))
-        .child(
-            text("Provider")
-                .absolute(144., 210.)
-                .font(muted_font)
-                .color(muted),
-        )
-        .child(
-            text("Model ID")
-                .absolute(286., 210.)
-                .font(muted_font)
-                .color(muted),
-        )
-        .child(caption("Planner", 26., 245.))
-        .child(field(
-            s,
-            PROVIDER,
-            "Planner provider",
-            "Provider name",
-            144.,
-            233.,
-            130.,
-        ))
-        .child(field(
-            s,
-            MODEL,
-            "Planner model ID",
-            "Model ID",
-            286.,
-            233.,
-            174.,
-        ))
-        .child(picker::trigger(PROVIDER, 233.))
-        .child(caption("Decision", 26., 286.))
-        .child(
-            text("Optional")
-                .absolute(26., 305.)
-                .font(muted_font)
-                .color(muted),
-        )
-        .child(field(
-            s,
-            DECIDER,
-            "Decision provider",
-            "Provider name",
-            144.,
-            285.,
-            130.,
-        ))
-        .child(field(
-            s,
-            DECISION,
-            "Decision model ID",
-            "Model ID",
-            286.,
-            285.,
-            174.,
-        ))
-        .child(picker::trigger(DECIDER, 285.))
-        .child(line(345.))
-        .child(
-            text(status.to_owned())
-                .absolute(26., 359.)
-                .w(484.)
-                .wrap_anywhere()
-                .font(muted_font)
-                .color(ink),
-        )
-        .child(button(
-            if s.running.is_some() && !fetching {
-                "Stop test"
-            } else {
-                "Test connection"
-            },
-            26.,
-            405.,
-            157.,
-            false,
-            |p, tx| p.request(false, tx),
-        ))
-        .child(button("Cancel", 297., 405., 96., false, |p, tx| {
-            p.clear();
-            tx.instant();
-        }))
-        .child(button(
-            "Save",
-            405.,
-            405.,
-            105.,
-            true,
-            Panel::apply_settings,
-        ));
-    if s.picker.open() {
-        form.child(picker::view(s))
-    } else {
-        form
+    let mut root = chrome::sheet().size(SIZE_SETTINGS.0, s.height());
+    let back = s.page != Page::Settings;
+    if back {
+        root = root.child(
+            chrome::tool("Back", &icons::BACK)
+                .key("back")
+                .absolute(10., 14.)
+                .on_press_tx(Panel::settings_back),
+        );
     }
+    root = root
+        .child(
+            text(title)
+                .font(chrome::TITLE)
+                .color(chrome::FG)
+                .absolute(if back { 46. } else { 18. }, 20.),
+        )
+        .child(
+            chrome::tool("Close", &icons::CLOSE)
+                .key("settings-close")
+                .absolute(292., 14.)
+                .on_press_tx(|p: &mut Panel, tx| {
+                    p.clear();
+                    tx.instant();
+                }),
+        );
+    root = match s.page {
+        Page::Settings => settings(s, root),
+        Page::Connection => edit(s, root, URL),
+        Page::Manual(i) => edit(s, root, i),
+        Page::Models(i) => picker::view(s, root, i),
+    };
+    if let Some((note, ink)) = s.status() {
+        root = root.child(
+            text(note.to_owned())
+                .key("settings-status")
+                .role("status")
+                .absolute(18., s.content_height() - 4.)
+                .w(300.)
+                .wrap_anywhere()
+                .font(chrome::SMALL)
+                .color(ink),
+        );
+    }
+    root
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -630,18 +707,86 @@ mod tests {
         assert!(editor.draft().is_err());
     }
 
-    fn active() -> Runtime<Panel> {
-        let panel = Panel {
-            settings: Editor::from_profile(PathBuf::new(), None),
+    fn panel(profile: Option<Preferences>) -> Panel {
+        Panel {
+            settings: Editor::from_profile(PathBuf::new(), profile),
             visible: Arc::new(AtomicBool::new(true)),
             focused: true,
             ..Default::default()
-        };
-        let mut rt = Runtime::new(panel, super::super::view, SIZE_SETTINGS, Env::new(true, 2.));
+        }
+    }
+
+    fn runtime(panel: Panel) -> Runtime<Panel> {
+        let mut rt = Runtime::new(
+            panel,
+            super::super::view,
+            (SIZE_SETTINGS.0, 480.),
+            Env::new(true, 2.),
+        );
         rt.on_key = Some(Panel::key);
         rt.poll = Some(Panel::poll);
         rt.frame(0.);
         rt
+    }
+
+    fn active() -> Runtime<Panel> {
+        runtime(panel(None))
+    }
+
+    #[test]
+    #[ignore = "requires an offscreen renderer and HYPRDRV_RENDER_DIR"]
+    fn capture_settings_pages() {
+        for (page, name) in [
+            (Page::Settings, "settings"),
+            (Page::Models(PROVIDER), "planner"),
+            (Page::Connection, "connection"),
+            (Page::Connection, "unavailable"),
+            (Page::Manual(PROVIDER), "manual"),
+        ] {
+            let mut p = panel(Some(Preferences {
+                provider: "studio".into(),
+                model: "qwen4".into(),
+                decision_provider: "local".into(),
+                decision_model: "d3-lite".into(),
+                base_url: "https://eavs.example.org".into(),
+                ..profile()
+            }));
+            p.settings.catalog = Some(Catalog {
+                planners: vec![Model {
+                    provider: "local".into(),
+                    model: "qwen4-small".into(),
+                }],
+                ..Default::default()
+            });
+            p.settings.show(page);
+            if name == "unavailable" {
+                p.settings.message = Some(probe_summary(mixed_results()));
+            }
+            super::super::paint_tests::capture(p, name);
+        }
+    }
+
+    fn mixed_results() -> Vec<gateway::Probe> {
+        vec![
+            gateway::Probe {
+                name: "Decision",
+                ms: 175,
+                result: Ok("schedule.today"),
+            },
+            gateway::Probe {
+                name: "Planner",
+                ms: 4,
+                result: Err("Model unavailable."),
+            },
+        ]
+    }
+
+    #[test]
+    fn failed_planner_keeps_the_decision_timing_visible() {
+        assert_eq!(
+            probe_summary(mixed_results()),
+            Err("Decision 175 ms\nPlanner — Model unavailable.".into())
+        );
     }
 
     fn catalog() -> Catalog {
@@ -695,50 +840,114 @@ mod tests {
 
     #[test]
     fn search_arrows_enter_and_escape_do_not_route_or_send_anything() {
-        let mut rt = active();
-        rt.update(|p, _| p.settings.catalog = Some(catalog()));
-        click(&mut rt, 486., 250.);
-        assert!(rt.state.settings.picker.open());
+        let mut p = panel(Some(profile()));
+        p.settings.catalog = Some(catalog());
+        let mut rt = runtime(p);
+        click(&mut rt, 84., 78.);
+        assert_eq!(rt.state.settings.page, Page::Models(PROVIDER));
         press(&mut rt, Key::PageDown);
         press(&mut rt, Key::Down);
         press(&mut rt, Key::Enter);
-        assert_eq!(rt.state.settings.fields[MODEL].text, "model-5");
-        press(&mut rt, Key::Down);
-        assert!(rt.state.settings.picker.open());
+        assert_eq!(rt.state.settings.fields[MODEL].text, "model-6");
+        click(&mut rt, 84., 78.);
         rt.paste("MODEL-1 INFERENCE");
         rt.frame(0.016);
         press(&mut rt, Key::Enter);
         assert_eq!(rt.state.settings.fields[PROVIDER].text, "inference");
         assert_eq!(rt.state.settings.fields[MODEL].text, "model-1");
-        click(&mut rt, 486., 300.);
+        click(&mut rt, 80., 122.);
         press(&mut rt, Key::Escape);
-        assert!(!rt.state.settings.picker.open() && rt.state.settings.open);
-        assert!(rt.state.settings.fields[DECISION].text.is_empty());
-        click(&mut rt, 486., 300.);
-        click(&mut rt, 220., 240.);
+        assert_eq!(rt.state.settings.page, Page::Settings);
+        click(&mut rt, 80., 122.);
+        click(&mut rt, 80., 160.);
         assert_eq!(rt.state.settings.fields[DECIDER].text, "local");
         assert_eq!(rt.state.settings.fields[DECISION].text, "vllm-sr/d3-lite");
-        click(&mut rt, 486., 300.);
-        click(&mut rt, 120., 418.);
-        assert!(rt.state.settings.fields[DECISION].text.is_empty());
+        click(&mut rt, 80., 122.);
+        rt.paste("off");
+        rt.frame(0.016);
+        press(&mut rt, Key::Enter);
         assert!(rt.state.settings.fields[DECIDER].text.is_empty());
-        assert!(rt.state.draft.is_empty() && rt.state.task.is_none());
+        assert!(rt.state.settings.fields[DECISION].text.is_empty());
         assert!(rt.state.settings.running.is_none());
+        assert!(rt.state.draft.text.is_empty() && rt.state.task.is_none());
     }
 
     #[test]
     fn configured_route_is_selectable_even_if_catalog_omits_it() {
-        let mut rt = active();
-        rt.update(|p, _| {
-            p.settings = Editor::from_profile(PathBuf::new(), Some(profile()));
-            p.settings.fields[MODEL].replace_text("other");
-            p.settings.catalog = Some(catalog());
-        });
-        rt.frame(0.016);
-        click(&mut rt, 486., 250.);
+        let mut p = panel(Some(profile()));
+        p.settings.fields[MODEL].replace_text("other");
+        p.settings.catalog = Some(catalog());
+        let mut rt = runtime(p);
+        click(&mut rt, 84., 78.);
         press(&mut rt, Key::Down);
         press(&mut rt, Key::Enter);
         assert!(rt.state.settings.draft().unwrap() == profile());
+    }
+
+    #[test]
+    fn new_connection_then_manual_entry_without_any_network() {
+        let mut rt = active();
+        let p = profile();
+        rt.paste(p.base_url);
+        rt.frame(0.016);
+        press(&mut rt, Key::Tab);
+        rt.paste(p.key);
+        rt.frame(0.016);
+        click(&mut rt, 282., 215.);
+        assert_eq!(rt.state.settings.page, Page::Settings);
+        assert!(rt.state.settings.connection().is_ok());
+        assert!(rt.state.settings.draft().is_err());
+        click(&mut rt, 80., 78.);
+        click(&mut rt, 80., 170.);
+        assert_eq!(rt.state.settings.page, Page::Manual(PROVIDER));
+        rt.paste("discard");
+        rt.frame(0.016);
+        press(&mut rt, Key::Escape);
+        assert_eq!(rt.state.settings.page, Page::Models(PROVIDER));
+        assert!(rt.state.settings.fields[PROVIDER].text.is_empty());
+        click(&mut rt, 80., 170.);
+        rt.paste(p.provider);
+        rt.frame(0.016);
+        press(&mut rt, Key::Tab);
+        rt.paste(p.model);
+        rt.frame(0.016);
+        press(&mut rt, Key::Enter);
+        assert_eq!(rt.state.settings.page, Page::Settings);
+        assert!(rt.state.settings.draft().unwrap() == profile());
+        assert!(rt.state.settings.running.is_none());
+        assert!(rt.state.draft.text.is_empty());
+    }
+
+    #[test]
+    fn escape_rolls_back_a_connection_then_drops_the_draft() {
+        let mut rt = active();
+        press(&mut rt, Key::Tab);
+        rt.paste("placeholder");
+        rt.frame(0.016);
+        assert_eq!(rt.state.settings.fields[KEY].text, "placeholder");
+        rt.state.focus(false, &mut Tx::default());
+        rt.state.focus(true, &mut Tx::default());
+        assert_eq!(rt.state.settings.fields[KEY].text, "placeholder");
+        press(&mut rt, Key::Escape);
+        assert_eq!(rt.state.settings.page, Page::Settings);
+        assert!(rt.state.settings.fields[KEY].text.is_empty());
+        press(&mut rt, Key::Escape);
+        assert!(!rt.state.settings.open);
+        assert!(rt.state.draft.text.is_empty());
+        assert!(rt.state.task.is_none() && rt.state.recording.is_none());
+    }
+
+    #[test]
+    fn empty_form_cannot_save_or_test_and_close_discards_it() {
+        let mut rt = active();
+        for x in [80., 282.] {
+            click(&mut rt, x, 214.);
+            assert!(rt.state.settings.running.is_none());
+            assert!(matches!(rt.state.settings.message, Some(Err(_))));
+            assert_eq!(rt.state.settings.page, Page::Connection);
+        }
+        click(&mut rt, 305., 30.);
+        assert!(!rt.state.settings.open);
     }
 
     #[test]
@@ -759,48 +968,45 @@ mod tests {
     }
 
     #[test]
-    fn tab_paste_and_escape_keep_input_out_of_the_command_router() {
-        let mut rt = active();
-        rt.pointer_down(201., 97.);
-        rt.pointer_up(201., 97.);
+    fn explicitly_requested_catalog_refresh_preserves_an_active_search() {
+        let mut p = panel(Some(profile()));
+        assert_eq!(p.settings.height(), 250.);
+        p.settings.show(Page::Models(PROVIDER));
+        assert_eq!(p.settings.height(), 204.);
+        let mut rt = runtime(p);
+        rt.paste("model-2");
         rt.frame(0.016);
-        rt.paste("https://first.example.org");
+        let (send, reply) = mpsc::channel();
+        let (stop, _) = mpsc::channel();
+        rt.state.settings.running = Some(Job {
+            fetching: true,
+            reply,
+            _stop: stop,
+        });
+        send.send(Ok(Reply::Models(catalog()))).unwrap();
         rt.frame(0.016);
-        assert_eq!(
-            rt.state.settings.fields[URL].text,
-            "https://first.example.org"
-        );
-        rt.key(key(Key::Tab));
-        rt.frame(0.016);
-        rt.paste("placeholder");
-        rt.frame(0.016);
-        assert_eq!(rt.state.settings.fields[KEY].text, "placeholder");
-        assert!(rt.state.draft.is_empty());
-        rt.state.focus(false, &mut Tx::default());
-        rt.state.focus(true, &mut Tx::default());
-        assert_eq!(rt.state.settings.fields[KEY].text, "placeholder");
-        rt.key(key(Key::Escape));
-        rt.frame(0.016);
-        assert!(!rt.state.settings.open);
-        assert!(rt.state.settings.fields[KEY].text.is_empty());
-        assert!(rt.state.task.is_none() && rt.state.recording.is_none());
+        assert!(rt.state.settings.running.is_none());
+        assert!(rt.state.settings.height() > 204.);
+        press(&mut rt, Key::Enter);
+        assert_eq!(rt.state.settings.fields[MODEL].text, "model-2");
+        assert_eq!(rt.state.settings.height(), 250.);
     }
 
     #[test]
-    fn empty_form_cannot_save_or_test_and_cancel_discards_it() {
-        let mut rt = active();
-        for x in [80., 462.] {
-            rt.pointer_down(x, 424.);
-            rt.pointer_up(x, 424.);
-            rt.frame(0.016);
-            assert!(rt.state.settings.running.is_none());
-            assert!(matches!(rt.state.settings.message, Some(Err(_))));
-            assert!(rt.state.settings.open);
-        }
-        rt.pointer_down(355., 424.);
-        rt.pointer_up(355., 424.);
+    fn backing_out_of_an_edited_connection_restores_only_the_matching_secret() {
+        let mut rt = runtime(panel(Some(profile())));
+        click(&mut rt, 80., 165.);
+        assert_eq!(rt.state.settings.page, Page::Connection);
+        press(&mut rt, Key::Text("x".into()));
+        assert!(rt.state.settings.connection().is_err());
+        press(&mut rt, Key::Tab);
+        rt.paste(format!("eavs-{}", "z".repeat(34)));
         rt.frame(0.016);
-        assert!(!rt.state.settings.open);
+        click(&mut rt, 24., 30.);
+        assert_eq!(rt.state.settings.page, Page::Settings);
+        assert!(rt.state.settings.fields[KEY].text.is_empty());
+        assert!(rt.state.settings.draft().unwrap() == profile());
+        assert!(rt.state.draft.text.is_empty());
     }
 
     #[test]
@@ -823,7 +1029,7 @@ mod tests {
                 .try_recv()
                 .is_err_and(|e| e == mpsc::TryRecvError::Disconnected)
         );
-        assert!(tx.send(Ok(Reply::Connected("Connected".into()))).is_err());
+        assert!(tx.send(Ok(Reply::Tested(Vec::new()))).is_err());
         assert!(rt.state.settings.message.is_none());
     }
 }

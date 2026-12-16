@@ -77,6 +77,13 @@ impl Task {
         )
     }
 
+    #[cfg(test)]
+    pub(crate) fn synthetic() -> (Self, Receiver<(u64, bool)>) {
+        // Capture approval events without starting a worker or touching an app.
+        let (task, worker) = Self::pair();
+        (task, worker.approvals)
+    }
+
     pub fn start(goal: String, services: Services, wake: Option<rune::Waker>) -> Result<Self> {
         let (task, mut worker) = Self::pair();
         worker.wake = wake;
