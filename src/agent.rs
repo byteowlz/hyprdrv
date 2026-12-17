@@ -314,7 +314,7 @@ fn reviewed_goal(
         ""
     };
     worker.review(
-        format!("Run automatically? EAVS may see app names and window text. Allow navigation, clicks and typing. Pi gets the result.{local} Scroll for full goal.\n\n{goal}"),
+        format!("Run automatically? The configured provider may see app names and window text. Allow navigation, clicks and typing. Pi gets the result.{local} Scroll for full goal.\n\n{goal}"),
         None,
         None,
     )?;
@@ -538,7 +538,7 @@ mod tests {
         })
         .unwrap();
         let shown = receive.try_recv().unwrap();
-        assert!(shown.contains("EAVS") && shown.contains("Pi gets the result"));
+        assert!(shown.contains("configured provider") && shown.contains("Pi gets the result"));
         assert!(shown.ends_with(&goal));
         assert_eq!(value["untrusted"], true);
         assert_eq!(value["truncated"], true);

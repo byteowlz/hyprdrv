@@ -8,6 +8,8 @@ mod cua;
 #[cfg(target_os = "macos")]
 mod decide;
 #[cfg(target_os = "macos")]
+mod discovery;
+#[cfg(target_os = "macos")]
 mod driver;
 #[cfg(target_os = "macos")]
 mod fast;
@@ -54,7 +56,7 @@ const HELP: &str = "hyprdrv   Ask a desktop assistant
   hyprdrv guide --hotkey CHORD      Use a different shortcut, e.g. ctrl+shift+g
   hyprdrv guide --check             Test registration and quit without reading any window
 
-Open Settings with Cmd+, to configure EAVS and fetch models.
+Cmd+, opens provider settings. Cmd+L opens the planner picker.
 Type a goal and press Return. Shortcuts run immediately. Approve a desktop goal once.
 Hold Space to give a command through eaRS. Release to submit. Esc cancels. Cmd+Q quits.
 

@@ -164,7 +164,7 @@ fn prompt(s: &Panel) -> El {
         .on_input_key(|p: &mut Panel, ev, tx| {
             // A space within a typed goal must stay in the native editor.
             let talk = matches!(&ev.key, Key::Text(c) if c==" " && p.draft.text.is_empty() && ev.mods==Default::default());
-            if talk || matches!(ev.key, Key::Escape | Key::Command(',') | Key::Command('q') | Key::Enter) {
+            if talk || matches!(ev.key, Key::Escape | Key::Command(',' | 'l' | 'q') | Key::Enter) {
                 p.key(ev, tx);
                 return true;
             }

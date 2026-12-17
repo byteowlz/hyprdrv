@@ -13,9 +13,26 @@ const ACCESS: &str = "Cannot safely access hyprdrv/eavs.toml.";
 const CONFLICT: &str = "Settings changed. Reopen settings before saving.";
 const WRITE: &str = "Could not save hyprdrv/eavs.toml.";
 const LIMIT: u64 = 256 * 1024;
+pub(crate) const MAX_PROFILES: usize = 24;
+
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub(crate) enum Kind {
+    #[default]
+    Eavs,
+    OpenAi,
+}
+
+// Keep the active route at the document root so existing EAVS settings
+// continue to work. A profile owns its whole route, including its secret.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct Profiles {
+    pub active: Preferences,
+    pub saved: Vec<Preferences>,
+}
 
 #[derive(Default, Clone, PartialEq, Eq)]
 pub(crate) struct Preferences {
+    pub kind: Kind,
     pub base_url: String,
     pub provider: String,
     pub model: String,
@@ -33,10 +50,23 @@ fn field(table: &Table, name: &str) -> Result<String> {
 }
 
 fn decode(table: &Table) -> Result<Preferences> {
+    let kind = match table.get("kind") {
+        None => Kind::Eavs,
+        Some(value) => match value.as_str() {
+            Some("eavs") => Kind::Eavs,
+            Some("openai") => Kind::OpenAi,
+            _ => return Err(INVALID),
+        },
+    };
     let mut prefs = Preferences {
+        kind,
         provider: field(table, "provider")?,
         model: field(table, "model")?,
-        key: field(table, "key")?,
+        key: match (kind, table.get("key")) {
+            (Kind::OpenAi, None) => String::new(),
+            (Kind::OpenAi, Some(value)) if value.as_str() == Some("") => String::new(),
+            _ => field(table, "key")?,
+        },
         ..Default::default()
     };
     if table.contains_key("base_url") {
@@ -49,21 +79,70 @@ fn decode(table: &Table) -> Result<Preferences> {
             prefs.decision_model = field(d, "model")?;
         }
     }
+    if kind == Kind::OpenAi {
+        // Share the gateway's exact loopback exception for keyless servers.
+        crate::gateway::validate(&prefs).map_err(|_| INVALID)?;
+    }
     Ok(prefs)
 }
 
-fn encode(mut table: Table, new: &Preferences) -> Result<String> {
+fn decode_profiles(table: &Table) -> Result<Profiles> {
+    let active = decode(table)?;
+    let mut saved = Vec::new();
+    if let Some(value) = table.get("saved_providers") {
+        let rows = value.as_array().ok_or(INVALID)?;
+        if rows.len() >= MAX_PROFILES {
+            return Err(INVALID);
+        }
+        for value in rows {
+            let row = value.as_table().ok_or(INVALID)?;
+            // Only the root can contain unrelated application settings.
+            // Refuse unknown nested fields instead of erasing them on save.
+            if row.keys().any(|key| {
+                !matches!(
+                    key.as_str(),
+                    "kind" | "base_url" | "provider" | "model" | "key" | "decision"
+                )
+            }) || row
+                .get("decision")
+                .and_then(Value::as_table)
+                .is_some_and(|d| {
+                    d.keys()
+                        .any(|key| !matches!(key.as_str(), "provider" | "model"))
+                })
+            {
+                return Err(INVALID);
+            }
+            let p = decode(row)?;
+            if p == active || saved.contains(&p) {
+                return Err(INVALID);
+            }
+            saved.push(p);
+        }
+    }
+    Ok(Profiles { active, saved })
+}
+
+fn encode_route(table: &mut Table, new: &Preferences) -> Result<()> {
+    match new.kind {
+        Kind::Eavs => {
+            table.remove("kind");
+        }
+        Kind::OpenAi => {
+            table.insert("kind".into(), Value::String("openai".into()));
+        }
+    }
     for (name, value) in [
         ("provider", &new.provider),
         ("model", &new.model),
         ("key", &new.key),
+        ("base_url", &new.base_url),
     ] {
-        table.insert(name.into(), Value::String(value.clone()));
-    }
-    if new.base_url.is_empty() {
-        table.remove("base_url");
-    } else {
-        table.insert("base_url".into(), Value::String(new.base_url.clone()));
+        if value.is_empty() {
+            table.remove(name);
+        } else {
+            table.insert(name.into(), Value::String(value.clone()));
+        }
     }
     if new.decision_provider.is_empty() && new.decision_model.is_empty() {
         if let Some(Value::Table(d)) = table.get_mut("decision") {
@@ -85,7 +164,26 @@ fn encode(mut table: Table, new: &Preferences) -> Result<String> {
         );
         d.insert("model".into(), Value::String(new.decision_model.clone()));
     }
-    if decode(&table)? != *new {
+    Ok(())
+}
+
+fn encode(mut table: Table, new: &Profiles) -> Result<String> {
+    if new.saved.len() >= MAX_PROFILES {
+        return Err(INVALID);
+    }
+    encode_route(&mut table, &new.active)?;
+    if new.saved.is_empty() {
+        table.remove("saved_providers");
+    } else {
+        let mut rows = Vec::with_capacity(new.saved.len());
+        for profile in &new.saved {
+            let mut row = Table::new();
+            encode_route(&mut row, profile)?;
+            rows.push(Value::Table(row));
+        }
+        table.insert("saved_providers".into(), Value::Array(rows));
+    }
+    if decode_profiles(&table)? != *new {
         return Err(INVALID);
     }
     let text = toml::to_string(&table).map_err(|_| INVALID)?;
@@ -133,12 +231,20 @@ fn parse(text: &str) -> Result<Table> {
 }
 
 pub(crate) fn load(root: &Path) -> Result<Option<Preferences>> {
+    Ok(load_profiles(root)?.map(|profiles| profiles.active))
+}
+
+pub(crate) fn load_profiles(root: &Path) -> Result<Option<Profiles>> {
     read(&directory(root)?.join("eavs.toml"))?
-        .map(|s| decode(&parse(&s)?))
+        .map(|s| decode_profiles(&parse(&s)?))
         .transpose()
 }
 
-pub(crate) fn save(root: &Path, original: Option<&Preferences>, new: &Preferences) -> Result<()> {
+pub(crate) fn save_profiles(
+    root: &Path,
+    original: Option<&Profiles>,
+    new: &Profiles,
+) -> Result<()> {
     let dir = directory(root)?;
     DirBuilder::new()
         .recursive(true)
@@ -148,7 +254,7 @@ pub(crate) fn save(root: &Path, original: Option<&Preferences>, new: &Preference
     let path = dir.join("eavs.toml");
     let snapshot = read(&path)?;
     let table = snapshot.as_deref().map(parse).transpose()?;
-    if table.as_ref().map(decode).transpose()?.as_ref() != original {
+    if table.as_ref().map(decode_profiles).transpose()?.as_ref() != original {
         return Err(CONFLICT);
     }
     // Merge into the most recent table to retain edits to unrelated values.
@@ -228,6 +334,132 @@ mod tests {
             key: "dummy test value".into(),
             ..Default::default()
         }
+    }
+
+    fn save(root: &Path, original: Option<&Preferences>, new: &Preferences) -> Result<()> {
+        let single = |p: &Preferences| Profiles {
+            active: p.clone(),
+            saved: Vec::new(),
+        };
+        save_profiles(root, original.map(single).as_ref(), &single(new))
+    }
+
+    fn direct() -> Preferences {
+        Preferences {
+            kind: Kind::OpenAi,
+            provider: "openai".into(),
+            base_url: "http://127.0.0.1:8000/v1".into(),
+            model: "local-chat".into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn switching_providers_preserves_secrets_and_restores_legacy_eavs() {
+        let dir = Scratch::new();
+        let legacy = Preferences {
+            decision_provider: "fast".into(),
+            decision_model: "decider".into(),
+            ..route()
+        };
+        save(&dir.0, None, &legacy).unwrap();
+        let text = fs::read_to_string(dir.path()).unwrap();
+        assert!(!text.contains("kind") && !text.contains("saved_providers"));
+        let original = load_profiles(&dir.0).unwrap().unwrap();
+        let remote = Preferences {
+            base_url: "https://chat.example.org/v1".into(),
+            key: "test-only-credential".into(),
+            ..direct()
+        };
+        let switched = Profiles {
+            active: direct(),
+            saved: vec![legacy.clone(), remote.clone()],
+        };
+        save_profiles(&dir.0, Some(&original), &switched).unwrap();
+        assert!(load(&dir.0).unwrap() == Some(direct()));
+        assert!(load_profiles(&dir.0).unwrap().as_ref() == Some(&switched));
+        let table = parse(&fs::read_to_string(dir.path()).unwrap()).unwrap();
+        assert!(!table.contains_key("key") && !table.contains_key("decision"));
+        assert_eq!(dir.path().metadata().unwrap().mode() & 0o777, 0o600);
+        let mut next = switched.clone();
+        std::mem::swap(&mut next.active, &mut next.saved[1]);
+        save_profiles(&dir.0, Some(&switched), &next).unwrap();
+        assert!(load(&dir.0).unwrap() == Some(remote));
+        assert!(load_profiles(&dir.0).unwrap().as_ref() == Some(&next));
+        save_profiles(&dir.0, Some(&next), &original).unwrap();
+        assert_eq!(fs::read_to_string(dir.path()).unwrap(), text);
+    }
+
+    #[test]
+    fn saved_route_conflicts_are_detected_but_unrelated_edits_survive() {
+        let dir = Scratch::new();
+        let original = Profiles {
+            active: route(),
+            saved: vec![direct()],
+        };
+        save_profiles(&dir.0, None, &original).unwrap();
+        let mut next = original.clone();
+        next.saved[0].model = "new-model".into();
+        let text = fs::read_to_string(dir.path()).unwrap();
+        fs::write(dir.path(), format!("other = 17\n{text}")).unwrap();
+        save_profiles(&dir.0, Some(&original), &next).unwrap();
+        assert_eq!(
+            save_profiles(&dir.0, Some(&original), &original),
+            Err(CONFLICT)
+        );
+        assert!(load_profiles(&dir.0).unwrap() == Some(next));
+        assert_eq!(
+            parse(&fs::read_to_string(dir.path()).unwrap()).unwrap()["other"].as_integer(),
+            Some(17)
+        );
+    }
+
+    #[test]
+    fn malformed_provider_lists_and_unscoped_direct_routes_are_rejected() {
+        let dir = Scratch::new();
+        save(&dir.0, None, &route()).unwrap();
+        let text = fs::read_to_string(dir.path()).unwrap();
+        for suffix in [
+            "kind = 'other'",
+            "kind = 0",
+            "saved_providers = [1]",
+            "[[saved_providers]]\nmodel = 'incomplete'",
+            "[[saved_providers]]\nprovider='openai'\nkind='openai'\nbase_url='https://chat.example.org'\nmodel='no-key'",
+            "[[saved_providers]]\nprovider='openai'\nkind='openai'\nbase_url='http://127.0.0.1:8000'\nmodel='m'\nsaved_providers=[]",
+        ] {
+            let bad = format!("{text}\n{suffix}");
+            fs::write(dir.path(), &bad).unwrap();
+            assert!(load_profiles(&dir.0).is_err());
+            assert!(save(&dir.0, Some(&route()), &route()).is_err());
+            assert_eq!(fs::read_to_string(dir.path()).unwrap(), bad);
+        }
+    }
+
+    #[test]
+    fn profile_limit_counts_active_and_rejects_repeated_entries() {
+        let dir = Scratch::new();
+        let profiles = Profiles {
+            active: route(),
+            saved: (1..MAX_PROFILES)
+                .map(|i| Preferences {
+                    model: format!("model-{i}"),
+                    ..direct()
+                })
+                .collect(),
+        };
+        save_profiles(&dir.0, None, &profiles).unwrap();
+        let mut extra = profiles.clone();
+        extra.saved.push(direct());
+        assert_eq!(save_profiles(&dir.0, Some(&profiles), &extra), Err(INVALID));
+        let duplicate = Profiles {
+            active: route(),
+            saved: vec![route()],
+        };
+        assert_eq!(
+            save_profiles(&dir.0, Some(&profiles), &duplicate),
+            Err(INVALID)
+        );
+        assert!(load_profiles(&dir.0).unwrap() == Some(profiles));
     }
 
     #[test]

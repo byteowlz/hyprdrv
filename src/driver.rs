@@ -351,7 +351,7 @@ impl Worker {
             None => match Gateway::load()? {
                 Some(api) => api,
                 None => {
-                    return initial.ok_or("Choose a planner in EAVS Settings for desktop goals.");
+                    return initial.ok_or("Choose a planner in Settings for desktop goals.");
                 }
             },
         };
@@ -367,8 +367,8 @@ impl Worker {
                 ""
             };
             self.review(format!(
-                "{prefix}Run automatically? Share app names and window text with {} via EAVS{extra}. Allow navigation, clicks and typing.\n\n{goal}",
-                gateway.model()
+                "{prefix}Run automatically? Share app names and window text with {} via {}{extra}. Allow navigation, clicks and typing.\n\n{goal}",
+                gateway.model(),gateway.destination()
             ),None,None)?;
         }
         self.status("Connecting to the desktop…")?;

@@ -1,16 +1,21 @@
-//! EAVS is the only handoff to a planner. Keep both listener and virtual
-//! credentials in private user configuration, outside the working directory.
+//! One immutable provider route per request. Local EAVS listener credentials
+//! must never reach an inference gateway or an OpenAI-compatible server.
 use std::io::Read;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-use reqwest::{Url, blocking::Client, redirect::Policy};
+use reqwest::{
+    Method, Url,
+    blocking::{Client, RequestBuilder},
+    redirect::Policy,
+};
 use serde::Deserialize;
 
 use crate::fast::{self, Choice};
 use crate::planner::{self, Step};
-use crate::preferences::{self, Preferences};
+use crate::preferences::{self, Kind, Preferences};
 
 #[derive(Deserialize)]
 struct Listener {
@@ -32,6 +37,7 @@ pub(crate) struct Gateway {
 enum Endpoint {
     Local { port: u16, token: String },
     Remote(Url),
+    OpenAi(Url),
 }
 
 const URL_ERROR: &str = "Enter an HTTPS gateway URL without a path, login or query.";
@@ -62,6 +68,60 @@ pub(crate) fn same_destination(a: &str, b: &str) -> bool {
     matches!((remote(a),remote(b)),(Ok(left),Ok(right)) if left == right)
 }
 
+const DIRECT_URL_ERROR: &str = "Enter an HTTPS API base URL or an HTTP loopback address.";
+
+// Normalize the path before comparing saved destinations or joining endpoints.
+// Parse the raw authority as well as the URL so nonliteral numeric forms such
+// as 127.1 or 2130706433 never qualify for the loopback HTTP exception.
+fn direct(value: &str) -> Result<(Url, bool), &'static str> {
+    let rest = value
+        .strip_prefix("https://")
+        .or_else(|| value.strip_prefix("http://"))
+        .ok_or(DIRECT_URL_ERROR)?;
+    let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
+    let path = path.strip_suffix('/').unwrap_or(path);
+    if value.len() > 2048
+        || authority.is_empty()
+        || authority.ends_with(':')
+        || rest.contains("//")
+        || value.contains(['\\', '?', '#', '@', '%'])
+        || value.chars().any(|c| c.is_control() || c.is_whitespace())
+        || path.split('/').any(|part| matches!(part, "." | ".."))
+    {
+        return Err(DIRECT_URL_ERROR);
+    }
+    let mut url = Url::parse(value).map_err(|_| DIRECT_URL_ERROR)?;
+    let literal = authority
+        .parse::<SocketAddr>()
+        .map(|addr| addr.ip())
+        .or_else(|_| {
+            authority
+                .strip_prefix('[')
+                .and_then(|s| s.strip_suffix(']'))
+                .unwrap_or(authority)
+                .parse::<IpAddr>()
+        });
+    let local = literal.is_ok_and(|ip| ip.is_loopback());
+    if url.host().is_none() || url.port() == Some(0) || (url.scheme() == "http" && !local) {
+        return Err(DIRECT_URL_ERROR);
+    }
+    if path.is_empty() {
+        url.set_path("/v1/");
+    } else if !url.path().ends_with('/') {
+        url.path_segments_mut()
+            .map_err(|_| DIRECT_URL_ERROR)?
+            .push("");
+    }
+    Ok((url, local))
+}
+
+pub(crate) fn same_route(kind: Kind, a: &str, b: &str) -> bool {
+    match kind {
+        Kind::Eavs => same_destination(a, b),
+        Kind::OpenAi => matches!((direct(a),direct(b)),(Ok(left),Ok(right)) if left == right),
+    }
+}
+
 fn provider_id(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 120
@@ -70,10 +130,24 @@ fn provider_id(s: &str) -> bool {
 }
 
 pub(crate) fn validate_connection(p: &Preferences) -> Result<(), &'static str> {
+    let invalid_key = p.key.len() > 2048 || !p.key.bytes().all(|b| b.is_ascii_graphic());
+    if p.kind == Kind::OpenAi {
+        let (_, local) = direct(&p.base_url)?;
+        if invalid_key || (!local && p.key.is_empty()) {
+            return Err("Enter a valid API key for this provider.");
+        }
+        if p.key
+            .get(..5)
+            .is_some_and(|s| s.eq_ignore_ascii_case("eavs-"))
+        {
+            return Err("Use a provider API key here. EAVS keys require an EAVS connection.");
+        }
+        return Ok(());
+    }
     if !p.base_url.is_empty() {
         remote(&p.base_url)?;
     }
-    if p.key.is_empty() || p.key.len() > 2048 || !p.key.bytes().all(|b| b.is_ascii_graphic()) {
+    if p.key.is_empty() || invalid_key {
         return Err("Enter a valid EAVS virtual key.");
     }
     if !p.base_url.is_empty() && (!p.key.starts_with("eavs-") || p.key.len() < 36) {
@@ -89,6 +163,13 @@ pub(crate) fn validate(p: &Preferences) -> Result<(), &'static str> {
     if !provider_id(&p.provider) || !model(&p.model) {
         return Err("Enter a planner provider and model ID.");
     }
+    if p.kind == Kind::OpenAi
+        && (p.provider != "openai"
+            || !p.decision_provider.is_empty()
+            || !p.decision_model.is_empty())
+    {
+        return Err("Choose one chat model for the OpenAI-compatible provider.");
+    }
     if (!p.decision_provider.is_empty() || !p.decision_model.is_empty())
         && (!provider_id(&p.decision_provider) || !model(&p.decision_model))
     {
@@ -98,7 +179,11 @@ pub(crate) fn validate(p: &Preferences) -> Result<(), &'static str> {
 }
 
 impl Endpoint {
-    fn resolve(root: &Path, gateway: &str) -> Result<Self, &'static str> {
+    fn resolve(root: &Path, route: &Preferences) -> Result<Self, &'static str> {
+        let gateway = &route.base_url;
+        if route.kind == Kind::OpenAi {
+            return Ok(Self::OpenAi(direct(gateway)?.0));
+        }
         // The inference ingress rejects operator credentials. Do not even
         // read them for a remote endpoint, including on the operator's Mac.
         if !gateway.is_empty() {
@@ -123,24 +208,35 @@ impl Endpoint {
         client: &Client,
         provider: &str,
         path: &str,
-    ) -> Result<reqwest::blocking::RequestBuilder, &'static str> {
+    ) -> Result<RequestBuilder, &'static str> {
         if !provider_id(provider) {
             return Err(CONFIG);
         }
+        if matches!(self, Self::OpenAi(_)) {
+            return self.build(client, Method::POST, path);
+        }
         let suffix = format!("{provider}/v1/{path}");
-        self.build(client, reqwest::Method::POST, &suffix)
+        self.build(client, Method::POST, &suffix)
     }
 
     fn build(
         &self,
         client: &Client,
-        method: reqwest::Method,
+        method: Method,
         suffix: &str,
-    ) -> Result<reqwest::blocking::RequestBuilder, &'static str> {
+    ) -> Result<RequestBuilder, &'static str> {
         match self {
-            Self::Remote(url) => {
+            Self::Remote(url) | Self::OpenAi(url) => {
+                if matches!(self, Self::OpenAi(_))
+                    && !matches!(
+                        (&method, suffix),
+                        (&Method::GET, "models") | (&Method::POST, "chat/completions")
+                    )
+                {
+                    return Err(DIRECT_URL_ERROR);
+                }
                 let target = url.join(suffix).map_err(|_| URL_ERROR)?;
-                if target.origin() != url.origin() {
+                if target.origin() != url.origin() || !target.path().starts_with(url.path()) {
                     return Err(URL_ERROR);
                 }
                 Ok(client.request(method, target))
@@ -152,8 +248,16 @@ impl Endpoint {
     }
 }
 
-const CONFIG: &str = "Check your hyprdrv EAVS route and credentials.";
-const UNAVAILABLE: &str = "No reply from EAVS. Check the proxy and model.";
+fn authorize(request: RequestBuilder, key: &str) -> RequestBuilder {
+    if key.is_empty() {
+        request
+    } else {
+        request.bearer_auth(key)
+    }
+}
+
+const CONFIG: &str = "Check your hyprdrv provider and credentials.";
+const UNAVAILABLE: &str = "No usable reply. Check the provider and model.";
 
 pub(crate) fn config() -> Result<PathBuf, &'static str> {
     std::env::var_os("XDG_CONFIG_HOME")
@@ -173,7 +277,7 @@ impl Gateway {
 
     pub(crate) fn connect(root: &Path, route: Preferences) -> Result<Self, &'static str> {
         validate(&route)?;
-        let endpoint = Endpoint::resolve(root, &route.base_url)?;
+        let endpoint = Endpoint::resolve(root, &route)?;
         let client = Self::client()?;
         Ok(Self {
             route,
@@ -202,12 +306,26 @@ impl Gateway {
         p: &Preferences,
     ) -> Result<crate::catalog::Catalog, &'static str> {
         validate_connection(p)?;
-        let endpoint = Endpoint::resolve(root, &p.base_url)?;
-        let request = endpoint
-            .build(&Self::client()?, reqwest::Method::GET, "v1/eavs/catalog")?
-            .bearer_auth(&p.key)
-            .timeout(Duration::from_secs(10));
-        crate::catalog::parse(&Self::send(request, 4 * 1024 * 1024)?)
+        let endpoint = Endpoint::resolve(root, p)?;
+        let suffix = match p.kind {
+            Kind::Eavs => "v1/eavs/catalog",
+            Kind::OpenAi => "models",
+        };
+        let request = endpoint.build(&Self::client()?, Method::GET, suffix)?;
+        let request = authorize(request, &p.key).timeout(Duration::from_secs(10));
+        let reply = Self::send(request, 4 * 1024 * 1024, p.kind)?;
+        match p.kind {
+            Kind::Eavs => crate::catalog::parse(&reply),
+            Kind::OpenAi => crate::catalog::parse_openai(&reply),
+        }
+    }
+
+    pub(crate) fn destination(&self) -> String {
+        match &self.endpoint {
+            Endpoint::Local { .. } => "local EAVS".into(),
+            Endpoint::Remote(url) => format!("EAVS at {}", url.as_str().trim_end_matches('/')),
+            Endpoint::OpenAi(url) => url.as_str().trim_end_matches('/').to_owned(),
+        }
     }
 
     pub fn model(&self) -> &str {
@@ -248,25 +366,33 @@ impl Gateway {
         path: &str,
         body: &serde_json::Value,
     ) -> Result<serde_json::Value, &'static str> {
-        let request = self
-            .endpoint
-            .request(&self.client, provider, path)?
-            .bearer_auth(&self.route.key)
-            .json(body);
-        Self::send(request, 262144)
+        let request = self.endpoint.request(&self.client, provider, path)?;
+        Self::send(
+            authorize(request, &self.route.key).json(body),
+            262144,
+            self.route.kind,
+        )
     }
 
     fn send(
-        request: reqwest::blocking::RequestBuilder,
+        request: RequestBuilder,
         limit: u64,
+        kind: Kind,
     ) -> Result<serde_json::Value, &'static str> {
         let response = request.send().map_err(|_| UNAVAILABLE)?;
         match response.status().as_u16() {
             200 => {}
+            401 | 403 if kind == Kind::OpenAi => {
+                return Err("Provider denied access. Check the API key.");
+            }
+            404 if kind == Kind::OpenAi => return Err("Check the API base URL and model ID."),
+            400 | 422 if kind == Kind::OpenAi => {
+                return Err("Provider rejected this request. Check model compatibility.");
+            }
             401 | 403 => return Err("EAVS denied this route. Check the hyprdrv key."),
             404 => return Err(missing_route(response)),
-            300..=399 => return Err("EAVS redirected the request. Enter the final HTTPS URL."),
-            429 => return Err("EAVS rate limit reached."),
+            300..=399 => return Err("Enter the final provider URL. Redirects are disabled."),
+            429 => return Err("Provider rate limit reached."),
             _ => return Err(UNAVAILABLE),
         }
         let mut bytes = Vec::new();
@@ -275,7 +401,7 @@ impl Gateway {
             .read_to_end(&mut bytes)
             .map_err(|_| UNAVAILABLE)?;
         if bytes.len() as u64 > limit {
-            return Err("EAVS reply too large.");
+            return Err("Provider reply too large.");
         }
         serde_json::from_slice(&bytes).map_err(|_| UNAVAILABLE)
     }
@@ -337,7 +463,7 @@ impl Gateway {
 }
 
 pub fn check() -> Result<(), String> {
-    let api = Gateway::load()?.ok_or("Configure EAVS in hyprdrv Settings first.")?;
+    let api = Gateway::load()?.ok_or("Choose a provider and planner in Settings first.")?;
     let probes = api.probe(|| false);
     for p in &probes {
         let model = if p.name == "Decision" {
@@ -351,7 +477,7 @@ pub fn check() -> Result<(), String> {
         match Gateway::fetch_models(&config()?, &api.route) {
             Ok(catalog) => {
                 println!(
-                    "Scoped catalog lists {} planners and {} decision models.",
+                    "Model catalog lists {} planners and {} decision models.",
                     catalog.planners.len(),
                     catalog.decisions.len()
                 );
@@ -369,6 +495,165 @@ pub fn check() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn provider(url: &str, key: &str) -> Preferences {
+        Preferences {
+            kind: Kind::OpenAi,
+            provider: "openai".into(),
+            model: "example/model".into(),
+            base_url: url.into(),
+            key: key.into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn direct_routes_preserve_prefix_and_never_receive_eavs_secrets() {
+        let root = Path::new("/no-listener");
+        let p = provider("https://example.org/api/v1", "test-api-key");
+        let api = Gateway::connect(root, p).unwrap();
+        assert_eq!(api.destination(), "https://example.org/api/v1");
+        assert!(
+            api.endpoint
+                .request(&api.client, "openai", "systemone")
+                .is_err()
+        );
+        assert!(
+            api.endpoint
+                .build(&api.client, Method::GET, "../models")
+                .is_err()
+        );
+        let request = api
+            .endpoint
+            .request(&api.client, "openai", "chat/completions")
+            .unwrap();
+        let request = authorize(request, &api.route.key).build().unwrap();
+        assert_eq!(
+            request.url().as_str(),
+            "https://example.org/api/v1/chat/completions"
+        );
+        assert_eq!(request.headers()["authorization"], "Bearer test-api-key");
+        assert!(!request.headers().contains_key("X-Eavs-Token"));
+        let mut v = api.route.clone();
+        v.decision_provider = "system-one".into();
+        v.decision_model = "tiny".into();
+        assert!(validate(&v).is_err());
+        for key in ["", "eavs-virtual", "EAVS-bearer", "bad\nkey"] {
+            assert!(validate_connection(&provider("https://example.org", key)).is_err());
+        }
+    }
+
+    #[test]
+    fn only_literal_loopback_can_skip_https_or_authentication() {
+        for url in [
+            "http://127.0.0.1:8080",
+            "http://[::1]:11434/v1",
+            "http://[::1]",
+            "https://127.0.0.1",
+        ] {
+            assert!(validate(&provider(url, "")).is_ok(), "{url}");
+        }
+        for url in [
+            "",
+            "http://127.1",
+            "http://2130706433",
+            "http://localhost:5000",
+            "http://127.0.0.1@other.invalid",
+            "http://example.org",
+            "http://10.2.3.4",
+            "https:///example.org",
+            "https://example.org:0",
+            "https://@example.org",
+            "https://example.org//",
+            "https://example.org/api/../v1",
+            "https://example.org/%2E%2e/v1",
+            "https://example.org?token=xx",
+            "https://example.org#bar",
+            "https://example.org\\@host",
+            "https://a b",
+        ] {
+            assert!(validate(&provider(url, "test-api-key")).is_err(), "{url}");
+        }
+        let same = |a: &str, b: &str| same_route(Kind::OpenAi, a, b);
+        assert!(same("https://EXAMPLE.org:443", "https://example.org/v1/"));
+        assert!(same(
+            "https://example.org/api/v1",
+            "https://example.org/api/v1/"
+        ));
+        assert!(!same(
+            "https://example.org/api/v1",
+            "https://example.org/v1"
+        ));
+        assert!(!same("https://example.org", "https://example.org:1443"));
+        assert!(!same_route(
+            Kind::Eavs,
+            "https://example.org",
+            "https://example.org/v1"
+        ));
+    }
+
+    #[test]
+    fn local_keyless_models_and_planning_use_direct_endpoints() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let p = provider(&format!("http://{}", server.local_addr().unwrap()), "");
+        let serve = std::thread::spawn(move || {
+            for (route, reply) in [
+                (
+                    "GET /v1/models HTTP/1.1",
+                    serde_json::json!({"data":[{"id":"example/model"}]}),
+                ),
+                (
+                    "POST /v1/chat/completions HTTP/1.1",
+                    serde_json::json!({"choices":[
+                        {"message":{"role":"assistant","content":r#"{"step":"wait"}"#}}
+                    ]}),
+                ),
+            ] {
+                let (mut client, _) = server.accept().unwrap();
+                client
+                    .set_read_timeout(Some(Duration::from_secs(3)))
+                    .unwrap();
+                let mut reader = BufReader::new(&client);
+                let mut header = String::new();
+                while !header.ends_with("\r\n\r\n") {
+                    assert!(reader.read_line(&mut header).unwrap() > 0);
+                }
+                assert_eq!(header.lines().next(), Some(route));
+                let lower = header.to_lowercase();
+                assert!(!lower.contains("authorization:"));
+                assert!(!lower.contains("x-eavs-token:"));
+                if route.starts_with("POST") {
+                    let len = lower
+                        .lines()
+                        .find_map(|s| s.strip_prefix("content-length: "))
+                        .unwrap();
+                    let mut body = vec![0; len.parse().unwrap()];
+                    reader.read_exact(&mut body).unwrap();
+                    assert_eq!(
+                        serde_json::from_slice::<serde_json::Value>(&body).unwrap()["model"],
+                        "example/model"
+                    );
+                }
+                let body = reply.to_string();
+                write!(
+                    client,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                )
+                .unwrap();
+            }
+        });
+        let root = Path::new("/no-listener");
+        let catalog = Gateway::fetch_models(root, &p).unwrap();
+        assert_eq!(catalog.planners[0].model, p.model);
+        let api = Gateway::connect(root, p).unwrap();
+        assert_eq!(api.decide("example"), Ok(Choice::Plan));
+        assert!(matches!(api.plan("example", &[], None), Ok(Step::Wait)));
+        serve.join().unwrap();
+    }
+
     #[test]
     fn unavailable_models_are_distinct_from_unknown_routes() {
         let reply = br#"{"error":{"code":"model_unavailable","message":"private host"}}"#;
@@ -414,7 +699,10 @@ mod tests {
     fn remote_request_never_uses_local_server_or_listener_token() {
         let endpoint = Endpoint::resolve(
             Path::new("/no-server-config"),
-            "https://gateway.example.org/",
+            &Preferences {
+                base_url: "https://gateway.example.org/".into(),
+                ..Default::default()
+            },
         )
         .unwrap();
         let client = Client::builder().no_proxy().build().unwrap();
@@ -432,7 +720,7 @@ mod tests {
         }
         assert!(endpoint.request(&client, "../other", "systemone").is_err());
         let req = endpoint
-            .build(&client, reqwest::Method::GET, "v1/eavs/catalog")
+            .build(&client, Method::GET, "v1/eavs/catalog")
             .unwrap()
             .build()
             .unwrap();
@@ -443,7 +731,7 @@ mod tests {
         assert!(!req.headers().contains_key("X-Eavs-Token"));
         assert!(
             endpoint
-                .build(&client, reqwest::Method::GET, "//other.example.org/")
+                .build(&client, Method::GET, "//other.example.org/")
                 .is_err()
         );
         let local = Endpoint::Local {

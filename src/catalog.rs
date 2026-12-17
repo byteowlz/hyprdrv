@@ -1,5 +1,5 @@
-//! Read EAVS's scoped serving catalog. Keep physical IDs only. The gateway
-//! builds its own URLs from the configured origin and supported operations.
+//! Keep model IDs only. Route and credential selection always come from
+//! the user's profile, never from an advertised URL.
 use serde_json::Value;
 
 const INVALID: &str = "Expected an EAVS v1 serving catalog.";
@@ -51,6 +51,23 @@ fn model(provider: &str, row: &Value) -> Option<Model> {
     Some(Model {
         provider: provider.into(),
         model: id.into(),
+    })
+}
+
+// OpenAI-compatible servers generally list IDs without an operation or
+// capability contract. Treat them as candidates and let the user probe one.
+pub(crate) fn parse_openai(reply: &Value) -> Result<Catalog, &'static str> {
+    const MALFORMED: &str = "Expected an OpenAI-compatible model list.";
+    let rows = reply["data"].as_array().ok_or(MALFORMED)?;
+    if rows.len() > MAX_MODELS || !reply["error"].is_null() {
+        return Err(MALFORMED);
+    }
+    let mut planners: Vec<_> = rows.iter().filter_map(|row| model("openai", row)).collect();
+    planners.sort_unstable();
+    planners.dedup();
+    Ok(Catalog {
+        planners,
+        decisions: Vec::new(),
     })
 }
 
@@ -124,6 +141,27 @@ pub(crate) fn parse(reply: &Value) -> Result<Catalog, &'static str> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn direct_ids_are_deduplicated_and_never_redirect_the_connection() {
+        let reply = json!({"data":[
+            {"id":"org/model", "provider":"untrusted", "request_path":"https://other.invalid"},
+            {"id":"a"}, {"id":"org/model"}, {"id":"bad\nid"}, {"id":"\u{202e}"},
+            {"id":"images", "input":["image"]}, {"type":"classifier"}
+        ]});
+        let catalog = parse_openai(&reply).unwrap();
+        assert_eq!(
+            catalog.planners,
+            ["a", "org/model"].map(|id| Model {
+                provider: "openai".into(),
+                model: id.into()
+            })
+        );
+        assert!(catalog.decisions.is_empty());
+        assert!(parse_openai(&json!({"models":[]})).is_err());
+        assert!(parse_openai(&json!({"data":[],"error":{"message":"failed"}})).is_err());
+        assert!(parse_openai(&json!({"data":vec![Value::Null;MAX_MODELS+1]})).is_err());
+    }
 
     fn example() -> Value {
         json!({

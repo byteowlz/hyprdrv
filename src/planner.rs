@@ -1,4 +1,4 @@
-//! EAVS plans one step at a time. This module has no desktop, network,
+//! The model plans one step at a time. This module has no desktop, network,
 //! authorization or execution capability.
 use serde::Deserialize;
 use serde_json::{Value, json};

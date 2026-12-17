@@ -1,5 +1,5 @@
-//! Model choices come only from the user's current settings and an explicitly
-//! fetched catalog. The query stays in the overlay.
+//! Search the selected connection’s live catalog locally and distinguish
+//! previously saved choices from models offered by this provider.
 use rune::{
     Align, Color, El, GrowthSpec, Key, KeyEvent, ScrollSpec, TextEdit, Tx, col, el, text,
     text_input,
@@ -7,6 +7,7 @@ use rune::{
 
 use super::{DECIDER, Editor, PROVIDER, Page, Panel, chrome, icons};
 use crate::catalog::Model;
+use crate::preferences::Kind;
 
 const ROW: f32 = 38.;
 const PAGE: usize = 6;
@@ -16,11 +17,18 @@ pub(super) struct Picker {
     pub(super) search: TextEdit,
     items: Vec<Model>,
     current: Option<Model>,
+    missing: Vec<Model>,
     matches: Vec<usize>,
     cursor: usize,
 }
 
 impl Picker {
+    pub(super) fn current_listed(&self) -> bool {
+        self.current
+            .as_ref()
+            .is_none_or(|m| !self.missing.contains(m))
+    }
+
     pub(super) fn height(&self) -> f32 {
         166. + ROW * self.matches.len().clamp(1, PAGE) as f32
     }
@@ -94,12 +102,18 @@ impl Editor {
                 items.push(saved);
             }
         }
+        self.picker.missing.clear();
         if let Some(catalog) = &self.catalog {
             let offered = if i == PROVIDER {
                 &catalog.planners
             } else {
                 &catalog.decisions
             };
+            self.picker.missing = items
+                .iter()
+                .filter(|m| !m.model.is_empty() && !offered.contains(m))
+                .cloned()
+                .collect();
             let pinned = items.len();
             for choice in offered {
                 if !items[..pinned].contains(choice) {
@@ -152,12 +166,21 @@ fn choice(p: &Panel, i: usize) -> El {
     let picker = &p.settings.picker;
     let item = picker.items[picker.matches[i]].clone();
     let selected = picker.current.as_ref() == Some(&item);
+    let missing = picker.missing.contains(&item);
     let name = if item.model.is_empty() {
         "Off"
     } else {
         item.model.as_str()
     };
+    let detail = if missing {
+        "Not listed".to_owned()
+    } else if p.settings.kind == Kind::OpenAi {
+        String::new()
+    } else {
+        item.provider.clone()
+    };
     let mut row = chrome::interactive(format!("{} {}", name, item.provider))
+        .help(format!("{} · {}", item.provider, name))
         .size(316., ROW)
         .px(8.)
         .gap(9.)
@@ -176,14 +199,14 @@ fn choice(p: &Panel, i: usize) -> El {
                 .truncate(),
         )
         .child(
-            text(item.provider.clone())
+            text(detail)
                 .font(chrome::SMALL)
                 .color(chrome::MUTED)
                 .max_w(106.)
                 .truncate()
                 .align(Align::End),
         );
-    if selected {
+    if selected && !missing {
         row = row.child(chrome::icon(&icons::CHECK, 17., chrome::GREEN));
     }
     row.on_press_tx(move |p: &mut Panel, tx| {
@@ -261,6 +284,23 @@ pub(super) fn view(s: &Editor, root: El, i: usize) -> El {
                         choice,
                     ),
             )
+    };
+    let root = if s.catalog.is_some()
+        && i == PROVIDER
+        && s.catalog.as_ref().is_some_and(|c| c.planners.is_empty())
+    {
+        root.child(
+            chrome::button("Providers", false)
+                .key("providers")
+                .absolute(140., y)
+                .w(94.)
+                .on_press_tx(|p: &mut Panel, tx| {
+                    tx.instant();
+                    p.settings.providers(tx);
+                }),
+        )
+    } else {
+        root
     };
     root.child(filter)
         .child(choices)

@@ -5,7 +5,7 @@ want and release, or type the goal and press **Return**. Local shortcuts
 run directly. For a general task, review the goal once. hyprdrv uses the
 [Cua Rust SDK](https://github.com/trycua/cua/tree/main/libs/cua-driver/rust)
 in-process to read windows, send input to a particular window and check
-what changed. The EAVS planner decides the next step from fresh evidence.
+what changed. Your chosen planner decides the next step from fresh evidence.
 
 ## Start
 
@@ -27,7 +27,7 @@ Click the overlay to refocus it if an app activation interrupts a review.
 1. In macOS **System Settings → Privacy & Security → Accessibility**, allow
    the app or terminal you run. Relaunch it after granting access. For
    optional screenshots, allow Screen Recording as well.
-2. In hyprdrv press **Command + ,**, set up [EAVS](#configure-eavs) and
+2. In hyprdrv press **Command + ,**, [choose a provider](#configure-providers) and
    select an available chat planner. A decision model alone cannot plan a
    multi-step goal. Choose an image-capable planner for visual work.
 3. Try a read-only goal on a document you can share with your planner,
@@ -59,7 +59,7 @@ Outlook needs Automation permission and reads the default calendar on the
 default account. Recurring meetings can be missing. An empty Outlook
 result is inconclusive. The `gog` account can differ from the browser login.
 Direct calendar results stay in the overlay for typed and spoken goals.
-For a desktop goal, text in an observed calendar window can reach EAVS.
+For a desktop goal, text in an observed calendar window can reach the selected provider.
 
 ## What Run allows
 
@@ -94,12 +94,12 @@ fallback to global mouse or keyboard control.
 With Pi on the same Mac, run `just install-pi` and start Pi or enter
 `/reload`. Ask Pi to delegate a complete task to hyprdrv. Review the
 **Pi** goal in the overlay. After approval, the same Rust loop handles
-the task through hyprdrv’s configured EAVS route. Pi receives the final
+the task through hyprdrv’s configured planner. Pi receives the final
 text, which can include a question or partial result. Cancel from Pi
 while the helper is active. The extension times out after six minutes.
 
 Individual inspect, act and press operations still require their own
-review. Those operations skip EAVS. The helper starts on demand with
+review. Those operations skip the planner. The helper starts on demand with
 a private stdio pipe, no listener, microphone or global shortcut.
 
 | Tool arguments | Result |
@@ -193,33 +193,53 @@ this shortcut ballot. The planner receives a fresh choice of windows,
 recent action receipts and the latest observation. Window text and images
 are treated as untrusted data.
 
-### Configure EAVS
+### Configure providers
 
-Click the gear in the command bar or press **Command + ,** while idle.
+Click the gear or press **Command + ,** in the empty bar. The first time,
+hyprdrv opens **Providers**. With a saved connection, **Command + L**
+jumps straight to the planner picker.
 
-1. Open **Connection**. It opens automatically on first use. Enter your
-   HTTPS gateway origin without a path, or leave it empty for local EAVS.
-   Paste a scoped virtual key and click **Done**.
-2. Choose **Fetch models** to read the key-filtered catalog without sending
-   a goal. Open **Planner** or **Decision** and search by model or provider.
-   Use the arrow keys to browse and **Return** to choose.
-3. Pick a chat planner and optionally a System One decision model. Use **Off**
-   to disable the decision model. Saved routes stay selectable when the
-   gateway omits them. **Enter manually** takes a provider and a model ID.
-4. To check the draft, open **Connection** and click **Test connection**.
-   This sends a fixed question to the selected models and reports latency.
-   Click **Done** to return. **Save** or **Command + S** on the main settings
-   sheet applies the changes to the next goal.
+1. Choose **Provider** to switch, edit the selected connection or add one.
+   Each connection remembers its own key and model choices.
+   * For **EAVS gateway**, pick a detected gateway or enter an HTTPS origin
+     without a path. Leave the URL empty for local EAVS. Paste a scoped
+     virtual key.
+   * For **OpenAI compatible**, enter the API base URL and its own API key.
+     A bare origin uses `/v1`. A path such as `/api/v1` is used as entered.
+     Only literal loopback addresses such as `http://127.0.0.1:8080`
+     and `http://[::1]:8080` allow HTTP or an empty key.
+2. Click **Next** or open **Planner**. The picker fetches the catalog in
+   the background. Type to filter, then use the arrow keys and **Return**
+   or click a model. Refresh to reload. **Not listed** means a saved ID is
+   absent from the current catalog. If the server cannot list models, use
+   **Enter manually**.
+3. For EAVS, **Decision** can also select a System One classifier or **Off**.
+   A key that only lists decision models needs access to a chat planner
+   for general goals. Direct connections use a single chat model.
+4. **Test connection** sends a fixed question and shows model latency.
+   It sends no desktop data. **Save** or **Command + S** applies the
+   changes to the next goal. To remove an inactive connection and its key,
+   click its ×, confirm removal and save.
 
-Use **Esc** or the back arrow to leave a picker or undo edits on a subpage.
-The close button discards the whole draft. A submitted request can still finish.
+**Esc** goes back. Closing the sheet discards all unsaved edits. A request
+already submitted to a provider may still finish.
 
-Settings writes a private, user-only TOML file at
-`$XDG_CONFIG_HOME/hyprdrv/eavs.toml` (defaults to
-`~/.config/hyprdrv/eavs.toml`). The key is stored as plaintext in that file.
-The editor hides saved keys. Leave the key field blank to keep the current
-key, or enter a new one when changing gateways. Saving can reformat the file
-and remove comments. You can also configure it by hand.
+EAVS detection checks for local configuration, an HTTPS `EAVS_URL` and
+compatible HTTPS connections enrolled with `eavs device`. It never scans
+the network, probes detected hosts or imports keys. For a gateway on
+another Mac, enter its HTTPS origin once if it isn't listed. The picker
+uses the selected gateway’s key-filtered `/v1/eavs/catalog`. It does not
+enumerate that gateway’s peers. A direct server must support Chat Completions
+(`POST /chat/completions` relative to the API base). Its `GET /models` list
+may include models that cannot chat. Test the selected model before use.
+
+Settings writes a user-only file at `$XDG_CONFIG_HOME/hyprdrv/eavs.toml`
+(default `~/.config/hyprdrv/eavs.toml`). **Keys are plaintext in that file.**
+The editor hides stored keys. Leave the key field blank to keep the key
+for the same destination. Changing destinations requires a new key unless
+the new connection allows keyless access. The active connection sits at the
+document root. Other connections use `[[saved_providers]]`. Saving can
+reformat the file and remove comments. Existing EAVS files still work.
 
 ```toml
 base_url = "https://eavs.example.org"
@@ -232,7 +252,7 @@ provider = "my-decider"
 model = "vllm-sr/d3-lite"
 ```
 
-When `base_url` is set, hyprdrv uses verified HTTPS and the virtual key alone.
+For EAVS with `base_url` set, hyprdrv uses verified HTTPS and the virtual key alone.
 The client needs no local EAVS service or listener token. Omit `base_url` for
 loopback. In that case the port and listener token come from
 `eavs/config.toml` in the same config root. `EAVS_AUTH_TOKEN` overrides the
@@ -247,9 +267,9 @@ cargo run --locked -- check-models
 This sends a fixed scheduling question to each configured model and shows
 latency and the proposed step. It never opens a calendar or runs the proposal.
 
-Without EAVS, a locally installed `~/.cargo/bin/dcsnmkr` can suggest single
+Without a configured provider, a locally installed `~/.cargo/bin/dcsnmkr` can suggest single
 actions for eligible requests using an already cached D3 Lite checkpoint.
-Cold CPU launches can be slow. The general planner requires EAVS.
+Cold CPU launches can be slow. General goals require a chat planner.
 
 Optional `HYPRDRV_VQTRS_PORT` sends the goal and control labels to the
 local vqtrs reranker with a 120 ms deadline. Its ranking is a hint.

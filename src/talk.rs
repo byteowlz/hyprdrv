@@ -340,6 +340,7 @@ impl Panel {
             return self.settings_key(event, tx);
         }
         match &event.key {
+            Key::Command('l') if !self.agent_mode && !tx.key_repeat() => self.pick_planner(tx),
             Key::Command(',') if !self.agent_mode && !tx.key_repeat() => self.configure(tx),
             Key::Command('q') => {
                 self.clear();
@@ -675,6 +676,7 @@ mod tests {
             for key in [
                 Key::Text(" ".into()),
                 Key::Command(','),
+                Key::Command('l'),
                 Key::Text("abc".into()),
                 Key::Enter,
                 Key::Tab,

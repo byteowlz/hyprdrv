@@ -1,4 +1,4 @@
-//! EAVS settings share the command overlay. A test uses an immutable draft,
+//! Provider settings share the command overlay. A test uses an immutable draft,
 //! never a desktop task. A saved key is never loaded into the text editor.
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver};
@@ -9,10 +9,12 @@ use rune::{Align, Color, El, Key, KeyEvent, TextEdit, Tx, text, text_input};
 use super::{Panel, chrome, icons};
 use crate::catalog::Catalog;
 use crate::gateway::{self, Gateway};
-use crate::preferences::{self, Preferences};
+use crate::preferences::{self, Kind, Preferences, Profiles};
 
 #[path = "picker.rs"]
 mod picker;
+#[path = "providers.rs"]
+mod providers;
 
 pub(super) const SIZE_SETTINGS: (f32, f32) = (336., 250.);
 const URL: usize = 0;
@@ -26,6 +28,8 @@ const DECISION: usize = 5;
 enum Page {
     #[default]
     Settings,
+    Providers,
+    Remove(usize),
     Connection,
     Models(usize),
     Manual(usize),
@@ -76,6 +80,9 @@ pub(super) struct Editor {
     pub(super) open: bool,
     root: PathBuf,
     original: Option<Preferences>,
+    book: providers::Book,
+    return_index: Option<usize>,
+    kind: Kind,
     fields: [TextEdit; 6],
     page: Page,
     previous: Option<[TextEdit; 2]>,
@@ -88,41 +95,82 @@ pub(super) struct Editor {
 
 impl Editor {
     fn load() -> Self {
-        let result = gateway::config().and_then(|root| preferences::load(&root).map(|p| (root, p)));
+        let result =
+            gateway::config().and_then(|root| preferences::load_profiles(&root).map(|p| (root, p)));
         match result {
-            Ok((root, p)) => Self::from_profile(root, p),
+            Ok((root, p)) => Self::from_profiles(root, p),
             Err(error) => Self {
                 load_error: Some(error),
-                ..Self::from_profile(PathBuf::new(), None)
+                ..Self::from_profiles(PathBuf::new(), None)
             },
         }
     }
 
-    fn from_profile(root: PathBuf, original: Option<Preferences>) -> Self {
-        let empty = Preferences::default();
-        let p = original.as_ref().unwrap_or(&empty);
-        let fields = [
+    fn editors(p: &Preferences) -> [TextEdit; 6] {
+        [
             TextEdit::new(&p.base_url),
             TextEdit::new("").secure(),
             TextEdit::new(&p.provider),
             TextEdit::new(&p.model),
             TextEdit::new(&p.decision_provider),
             TextEdit::new(&p.decision_model),
-        ];
+        ]
+    }
+
+    fn from_profiles(root: PathBuf, disk: Option<Profiles>) -> Self {
+        let original = disk.as_ref().map(|d| d.active.clone());
+        let current = original.clone().unwrap_or_default();
         let mut s = Self {
             root,
             original,
-            fields,
+            fields: Self::editors(&current),
+            kind: current.kind,
+            book: providers::Book::load(disk),
             open: true,
-            ..Self::default()
+            ..Default::default()
         };
         if s.original.is_none() {
-            s.show(Page::Connection);
+            s.show(Page::Providers);
         }
         s
     }
 
+    #[cfg(test)]
+    fn from_profile(root: PathBuf, original: Option<Preferences>) -> Self {
+        Self::from_profiles(
+            root,
+            original.map(|active| Profiles {
+                active,
+                saved: Vec::new(),
+            }),
+        )
+    }
+
+    fn open_page(&mut self, page: Page, tx: &mut Tx) {
+        if page == Page::Providers {
+            self.providers(tx);
+            return;
+        }
+        if matches!(page, Page::Models(_)) {
+            self.changed();
+        }
+        self.show(page);
+        if matches!(page, Page::Models(_))
+            && self.catalog.is_none()
+            && self.running.is_none()
+            && self.root.is_absolute()
+            && let Err(reason) = self.run(true, tx)
+        {
+            self.message = Some(Err(reason.into()));
+        }
+    }
+
     fn show(&mut self, page: Page) {
+        if page == Page::Settings {
+            self.changed();
+            self.book.adding = false;
+            self.return_index = None;
+        }
         self.page = page;
         self.message = None;
         self.picker = picker::Picker::default();
@@ -131,7 +179,12 @@ impl Editor {
         }
         self.previous = page.fields().map(|i| {
             let previous = [self.fields[i].clone(), self.fields[i + 1].clone()];
-            self.fields[i].focused = true;
+            let focus = if self.kind == Kind::OpenAi && i == PROVIDER {
+                MODEL
+            } else {
+                i
+            };
+            self.fields[focus].focused = true;
             previous
         });
         if let Page::Models(i) = page {
@@ -141,6 +194,10 @@ impl Editor {
     }
 
     fn back(&mut self) {
+        if self.page == Page::Connection {
+            self.cancel_connection();
+            return;
+        }
         if let Some(i) = self.page.fields()
             && let Some([a, b]) = self.previous.take()
         {
@@ -148,6 +205,8 @@ impl Editor {
             self.fields[i + 1] = b;
         }
         let target = match self.page {
+            Page::Remove(_) => Page::Providers,
+            Page::Models(PROVIDER) if self.fields[MODEL].text.trim().is_empty() => Page::Connection,
             Page::Manual(i) => Page::Models(i),
             _ => Page::Settings,
         };
@@ -155,10 +214,25 @@ impl Editor {
         self.show(target);
     }
 
-    fn done(&mut self) -> Result<(), &'static str> {
+    fn done(&mut self, tx: &mut Tx) -> Result<(), &'static str> {
         match self.page {
             Page::Connection => {
-                self.connection()?;
+                let p = self.connection()?;
+                self.book.check(&p)?;
+                let replaced = self.destination_changed();
+                let new_key = !self.fields[KEY].text.is_empty();
+                if replaced {
+                    for i in [MODEL, DECIDER, DECISION] {
+                        self.fields[i].clear();
+                    }
+                    if self.kind == Kind::Eavs {
+                        self.fields[PROVIDER].clear();
+                    }
+                }
+                if replaced || new_key || self.fields[MODEL].text.trim().is_empty() {
+                    self.open_page(Page::Models(PROVIDER), tx);
+                    return Ok(());
+                }
             }
             Page::Manual(i) => {
                 let provider = self.fields[i].text.trim();
@@ -202,10 +276,12 @@ impl Editor {
     }
 
     fn content_height(&self) -> f32 {
-        if matches!(self.page, Page::Models(_)) {
-            self.picker.height()
-        } else {
-            SIZE_SETTINGS.1
+        match self.page {
+            Page::Providers => self.book.height(),
+            Page::Remove(_) => 202.,
+            Page::Models(_) => self.picker.height(),
+            Page::Settings if self.kind == Kind::OpenAi => SIZE_SETTINGS.1 - 44.,
+            _ => SIZE_SETTINGS.1,
         }
     }
 
@@ -221,9 +297,10 @@ impl Editor {
     }
 
     fn destination_changed(&self) -> bool {
-        self.original
-            .as_ref()
-            .is_some_and(|p| !gateway::same_destination(&p.base_url, self.fields[URL].text.trim()))
+        self.original.as_ref().is_some_and(|p| {
+            p.kind != self.kind
+                || !gateway::same_route(self.kind, &p.base_url, self.fields[URL].text.trim())
+        })
     }
 
     fn connection(&self) -> Result<Preferences, &'static str> {
@@ -232,6 +309,7 @@ impl Editor {
         }
         let field = |i: usize| self.fields[i].text.trim().to_owned();
         let mut p = Preferences {
+            kind: self.kind,
             base_url: field(URL),
             key: field(KEY),
             provider: field(PROVIDER),
@@ -242,10 +320,11 @@ impl Editor {
         if p.key.is_empty()
             && let Some(previous) = &self.original
         {
-            if self.destination_changed() {
+            if !self.destination_changed() {
+                p.key.clone_from(&previous.key);
+            } else if self.kind == Kind::Eavs {
                 return Err("Enter a key for the new gateway.");
             }
-            p.key.clone_from(&previous.key);
         }
         gateway::validate_connection(&p)?;
         Ok(p)
@@ -263,9 +342,6 @@ impl Editor {
     }
 
     fn edited(&mut self, index: usize) {
-        if !matches!(index, URL | KEY) && self.running.as_ref().is_some_and(|job| job.fetching) {
-            return;
-        }
         self.changed();
         if index == URL {
             // A typed replacement is scoped to the destination it was entered for.
@@ -287,7 +363,7 @@ impl Editor {
         let (send, reply) = mpsc::channel();
         let (stop, cancelled) = mpsc::channel();
         thread::Builder::new()
-            .name("EAVS settings".into())
+            .name("provider settings".into())
             .spawn(move || {
                 let stopped =
                     || matches!(cancelled.try_recv(), Err(mpsc::TryRecvError::Disconnected));
@@ -314,15 +390,16 @@ impl Editor {
     }
 
     pub(super) fn poll(&mut self, tx: &mut Tx) -> bool {
+        let discovered = self.book.poll(tx);
         let Some(test) = &self.running else {
-            return false;
+            return discovered;
         };
         let result = match test.reply.try_recv() {
             Ok(result) => result,
             Err(mpsc::TryRecvError::Disconnected) => Err("Gateway request stopped."),
             Err(mpsc::TryRecvError::Empty) => {
                 tx.wake_after(std::time::Duration::from_millis(32));
-                return false;
+                return discovered;
             }
         };
         self.running = None;
@@ -338,14 +415,32 @@ impl Editor {
                 }
                 let unit = if decisions == 1 { "model" } else { "models" };
                 let role = if planners == 1 { "planner" } else { "planners" };
-                Ok(format!("{planners} {role} · {decisions} decision {unit}"))
+                if planners == 0 && !matches!(self.page, Page::Models(DECIDER)) {
+                    return Err(if self.kind == Kind::Eavs {
+                        "No planners for this key. Check its scope or switch providers."
+                    } else {
+                        "No chat models listed. Enter a model ID manually."
+                    }
+                    .into());
+                }
+                if matches!(self.page, Page::Models(PROVIDER))
+                    && !self.fields[MODEL].text.is_empty()
+                    && !self.picker.current_listed()
+                {
+                    return Err("Saved model not listed. Choose an available model.".into());
+                }
+                if self.kind == Kind::OpenAi {
+                    Ok(format!("{planners} {role}"))
+                } else {
+                    Ok(format!("{planners} {role} · {decisions} decision {unit}"))
+                }
             }
         }));
         true
     }
 
     fn save(&self) -> Result<(), &'static str> {
-        preferences::save(&self.root, self.original.as_ref(), &self.draft()?)
+        self.book.save(&self.root, self.draft()?)
     }
 }
 
@@ -364,11 +459,27 @@ impl Panel {
         }
         self.clear();
         self.settings = Editor::load();
+        if self.settings.page == Page::Providers {
+            self.settings.discover(tx);
+        }
         tx.instant();
     }
 
+    pub(super) fn pick_planner(&mut self, tx: &mut Tx) {
+        if self.can_configure() {
+            self.configure(tx);
+            if self.settings.page == Page::Settings {
+                self.settings.open_page(Page::Models(PROVIDER), tx);
+            }
+        }
+    }
+
     fn settings_back(&mut self, tx: &mut Tx) {
-        if self.settings.page == Page::Settings {
+        if self.settings.page == Page::Settings
+            || (self.settings.page == Page::Providers
+                && self.settings.book.index.is_none()
+                && self.settings.fields[MODEL].text.is_empty())
+        {
             self.clear();
         } else {
             self.settings.back();
@@ -377,7 +488,7 @@ impl Panel {
     }
 
     fn settings_done(&mut self, tx: &mut Tx) {
-        if let Err(error) = self.settings.done() {
+        if let Err(error) = self.settings.done(tx) {
             self.settings.message = Some(Err(error.into()));
         }
         tx.instant();
@@ -467,65 +578,63 @@ fn option(page: Page, label: &'static str, glyph: &'static rune::Icon, value: &s
         .child(chrome::icon(&icons::FORWARD, 14., chrome::MUTED))
         .on_press_tx(move |p: &mut Panel, tx| {
             tx.instant();
-            p.settings.show(page)
+            p.settings.open_page(page, tx)
         })
 }
 
 fn settings(s: &Editor, root: El) -> El {
     let planner = s.fields[MODEL].text.trim();
     let decision = s.fields[DECISION].text.trim();
-    let fetching = s.running.as_ref().is_some_and(|job| job.fetching);
-    let fetch = if fetching { "Dismiss" } else { "Fetch models" };
-    root.child(option(
-        Page::Models(PROVIDER),
-        "Planner",
-        &icons::SESSIONS,
-        if planner.is_empty() {
-            "Choose"
-        } else {
-            planner
-        },
-        56.,
-    ))
-    .child(option(
-        Page::Models(DECIDER),
-        "Decision",
-        &icons::BRANCH,
-        if decision.is_empty() { "Off" } else { decision },
-        100.,
-    ))
-    .child(option(
-        Page::Connection,
-        "Connection",
-        &icons::LINK,
-        "EAVS",
-        144.,
-    ))
-    .child(
-        chrome::interactive(fetch)
-            .key("fetch")
-            .absolute(18., 202.)
-            .size(127., 32.)
-            .center()
-            .gap(7.)
-            .radius(16.)
-            .fill(Color::WHITE.alpha(0.06))
-            .child(chrome::icon(
-                if fetching {
-                    &icons::STOP
-                } else {
-                    &icons::REFRESH
-                },
-                17.,
-                chrome::FG,
-            ))
-            .child(text(fetch).font(chrome::SMALL).color(chrome::FG))
-            .on_press_tx(|p: &mut Panel, tx| p.request(true, tx)),
+    let provider = providers::name(s.kind, s.fields[URL].text.trim());
+    let y = s.content_height() - 48.;
+    let mut root = root
+        .child(option(
+            Page::Providers,
+            "Provider",
+            &icons::LINK,
+            if provider.is_empty() {
+                "Choose"
+            } else {
+                &provider
+            },
+            56.,
+        ))
+        .child(option(
+            Page::Models(PROVIDER),
+            "Planner",
+            &icons::SESSIONS,
+            if planner.is_empty() {
+                "Choose"
+            } else {
+                planner
+            },
+            100.,
+        ));
+    if s.kind == Kind::Eavs {
+        root = root.child(option(
+            Page::Models(DECIDER),
+            "Decision",
+            &icons::BRANCH,
+            if decision.is_empty() { "Off" } else { decision },
+            144.,
+        ));
+    }
+    let test = if s.running.is_some() {
+        "Stop test"
+    } else {
+        "Test connection"
+    };
+    root.child(
+        chrome::button(test, false)
+            .key("test")
+            .absolute(18., y)
+            .w(122.)
+            .on_press_tx(|p: &mut Panel, tx| p.request(false, tx)),
     )
     .child(
         chrome::button("Save", true)
             .key("save")
-            .absolute(264., 202.)
+            .absolute(264., y)
             .w(54.)
             .on_press_tx(Panel::apply_settings),
     )
@@ -533,28 +642,46 @@ fn settings(s: &Editor, root: El) -> El {
 
 fn edit(s: &Editor, mut root: El, first: usize) -> El {
     let fields = if first == URL {
-        let saved = s.original.is_some() && !s.destination_changed();
+        let saved =
+            s.original.as_ref().is_some_and(|p| !p.key.is_empty()) && !s.destination_changed();
+        let direct = s.kind == Kind::OpenAi;
         let testing = s.running.as_ref().is_some_and(|job| !job.fetching);
-        root = root.child(
-            chrome::button(
-                if testing {
-                    "Stop test"
-                } else {
-                    "Test connection"
-                },
-                false,
-            )
-            .key("test")
-            .absolute(18., 202.)
-            .w(122.)
-            .on_press_tx(|p: &mut Panel, tx| p.request(false, tx)),
-        );
+        if s.book.adding || s.destination_changed() {
+            root = root.child(
+                chrome::button("Cancel", false)
+                    .key("cancel")
+                    .absolute(18., 202.)
+                    .w(72.)
+                    .on_press_tx(Panel::settings_back),
+            );
+        } else {
+            root = root.child(
+                chrome::button(
+                    if testing {
+                        "Stop test"
+                    } else {
+                        "Test connection"
+                    },
+                    false,
+                )
+                .key("test")
+                .absolute(18., 202.)
+                .w(122.)
+                .on_press_tx(|p: &mut Panel, tx| p.request(false, tx)),
+            );
+        }
         [
-            ("Gateway URL", "Leave blank for local EAVS"),
+            if direct {
+                ("API base URL", "https://api.example.com/v1")
+            } else {
+                ("Gateway URL", "Leave blank for local EAVS")
+            },
             (
-                "Virtual key",
+                if direct { "API key" } else { "Virtual key" },
                 if saved {
                     "Saved key · Enter to replace"
+                } else if direct {
+                    "Optional for 127.0.0.1 or [::1]"
                 } else {
                     "Paste a scoped virtual key"
                 },
@@ -565,6 +692,17 @@ fn edit(s: &Editor, mut root: El, first: usize) -> El {
     };
     for (offset, (label, placeholder)) in fields.into_iter().enumerate() {
         let i = first + offset;
+        if first == PROVIDER && s.kind == Kind::OpenAi && offset == 0 {
+            root = root.child(
+                text("Enter the model ID used by this provider.")
+                    .font(chrome::BODY)
+                    .color(chrome::MUTED)
+                    .absolute(18., 70.)
+                    .w(300.)
+                    .wrap_anywhere(),
+            );
+            continue;
+        }
         let y = 58. + offset as f32 * 70.;
         let field = &s.fields[i];
         root = root
@@ -602,23 +740,41 @@ fn edit(s: &Editor, mut root: El, first: usize) -> El {
             );
     }
     root.child(
-        chrome::button("Done", true)
-            .key("done")
-            .absolute(258., 202.)
-            .w(60.)
-            .on_press_tx(Panel::settings_done),
+        chrome::button(
+            if first == URL
+                && (s.book.adding
+                    || s.destination_changed()
+                    || !s.fields[KEY].text.is_empty()
+                    || s.fields[MODEL].text.is_empty())
+            {
+                "Next"
+            } else {
+                "Done"
+            },
+            true,
+        )
+        .key("done")
+        .absolute(258., 202.)
+        .w(60.)
+        .on_press_tx(Panel::settings_done),
     )
 }
 
 pub(super) fn view(s: &Editor) -> El {
     let title = match s.page {
         Page::Settings => "Settings",
-        Page::Connection => "Connection",
+        Page::Providers => "Providers",
+        Page::Remove(_) => "Remove provider?",
+        Page::Connection if s.kind == Kind::OpenAi => "OpenAI compatible",
+        Page::Connection => "EAVS gateway",
         Page::Models(PROVIDER) | Page::Manual(PROVIDER) => "Planner",
         Page::Models(_) | Page::Manual(_) => "Decision",
     };
     let mut root = chrome::sheet().size(SIZE_SETTINGS.0, s.height());
-    let back = s.page != Page::Settings;
+    let back = !(s.page == Page::Settings
+        || (s.page == Page::Providers
+            && s.book.index.is_none()
+            && s.fields[MODEL].text.is_empty()));
     if back {
         root = root.child(
             chrome::tool("Back", &icons::BACK)
@@ -645,6 +801,8 @@ pub(super) fn view(s: &Editor) -> El {
         );
     root = match s.page {
         Page::Settings => settings(s, root),
+        Page::Providers => providers::list(s, root),
+        Page::Remove(i) => providers::remove(s, root, i),
         Page::Connection => edit(s, root, URL),
         Page::Manual(i) => edit(s, root, i),
         Page::Models(i) => picker::view(s, root, i),
@@ -730,7 +888,9 @@ mod tests {
     }
 
     fn active() -> Runtime<Panel> {
-        runtime(panel(None))
+        let mut p = panel(None);
+        p.settings.add(Kind::Eavs, "");
+        runtime(p)
     }
 
     #[test]
@@ -738,6 +898,10 @@ mod tests {
     fn capture_settings_pages() {
         for (page, name) in [
             (Page::Settings, "settings"),
+            (Page::Providers, "providers"),
+            (Page::Providers, "detected"),
+            (Page::Connection, "direct"),
+            (Page::Models(PROVIDER), "missing"),
             (Page::Models(PROVIDER), "planner"),
             (Page::Connection, "connection"),
             (Page::Connection, "unavailable"),
@@ -758,7 +922,39 @@ mod tests {
                 }],
                 ..Default::default()
             });
+            if name == "providers" || name == "detected" {
+                p.settings.book.set_detected(vec![
+                    crate::discovery::Candidate {
+                        name: "Local EAVS".into(),
+                        url: String::new(),
+                    },
+                    crate::discovery::Candidate {
+                        name: "Studio".into(),
+                        url: "https://studio.example.com".into(),
+                    },
+                ]);
+                if name == "detected" {
+                    p = panel(None);
+                    p.settings
+                        .book
+                        .set_detected(vec![crate::discovery::Candidate {
+                            name: "Local EAVS".into(),
+                            url: String::new(),
+                        }]);
+                }
+            }
+            if name == "direct" {
+                p.settings.add(Kind::OpenAi, "");
+            }
+            if name == "missing" {
+                p.settings.catalog = Some(Catalog::default());
+            }
             p.settings.show(page);
+            if name == "missing" {
+                p.settings.message = Some(Err(
+                    "No planners for this key. Check its scope or switch providers.".into(),
+                ));
+            }
             if name == "unavailable" {
                 p.settings.message = Some(probe_summary(mixed_results()));
             }
@@ -843,26 +1039,26 @@ mod tests {
         let mut p = panel(Some(profile()));
         p.settings.catalog = Some(catalog());
         let mut rt = runtime(p);
-        click(&mut rt, 84., 78.);
+        click(&mut rt, 84., 122.);
         assert_eq!(rt.state.settings.page, Page::Models(PROVIDER));
         press(&mut rt, Key::PageDown);
         press(&mut rt, Key::Down);
         press(&mut rt, Key::Enter);
         assert_eq!(rt.state.settings.fields[MODEL].text, "model-6");
-        click(&mut rt, 84., 78.);
+        click(&mut rt, 84., 122.);
         rt.paste("MODEL-1 INFERENCE");
         rt.frame(0.016);
         press(&mut rt, Key::Enter);
         assert_eq!(rt.state.settings.fields[PROVIDER].text, "inference");
         assert_eq!(rt.state.settings.fields[MODEL].text, "model-1");
-        click(&mut rt, 80., 122.);
+        click(&mut rt, 80., 164.);
         press(&mut rt, Key::Escape);
         assert_eq!(rt.state.settings.page, Page::Settings);
-        click(&mut rt, 80., 122.);
+        click(&mut rt, 80., 164.);
         click(&mut rt, 80., 160.);
         assert_eq!(rt.state.settings.fields[DECIDER].text, "local");
         assert_eq!(rt.state.settings.fields[DECISION].text, "vllm-sr/d3-lite");
-        click(&mut rt, 80., 122.);
+        click(&mut rt, 80., 164.);
         rt.paste("off");
         rt.frame(0.016);
         press(&mut rt, Key::Enter);
@@ -878,7 +1074,7 @@ mod tests {
         p.settings.fields[MODEL].replace_text("other");
         p.settings.catalog = Some(catalog());
         let mut rt = runtime(p);
-        click(&mut rt, 84., 78.);
+        click(&mut rt, 84., 122.);
         press(&mut rt, Key::Down);
         press(&mut rt, Key::Enter);
         assert!(rt.state.settings.draft().unwrap() == profile());
@@ -894,10 +1090,9 @@ mod tests {
         rt.paste(p.key);
         rt.frame(0.016);
         click(&mut rt, 282., 215.);
-        assert_eq!(rt.state.settings.page, Page::Settings);
+        assert_eq!(rt.state.settings.page, Page::Models(PROVIDER));
         assert!(rt.state.settings.connection().is_ok());
         assert!(rt.state.settings.draft().is_err());
-        click(&mut rt, 80., 78.);
         click(&mut rt, 80., 170.);
         assert_eq!(rt.state.settings.page, Page::Manual(PROVIDER));
         rt.paste("discard");
@@ -929,7 +1124,7 @@ mod tests {
         rt.state.focus(true, &mut Tx::default());
         assert_eq!(rt.state.settings.fields[KEY].text, "placeholder");
         press(&mut rt, Key::Escape);
-        assert_eq!(rt.state.settings.page, Page::Settings);
+        assert_eq!(rt.state.settings.page, Page::Providers);
         assert!(rt.state.settings.fields[KEY].text.is_empty());
         press(&mut rt, Key::Escape);
         assert!(!rt.state.settings.open);
@@ -940,8 +1135,8 @@ mod tests {
     #[test]
     fn empty_form_cannot_save_or_test_and_close_discards_it() {
         let mut rt = active();
-        for x in [80., 282.] {
-            click(&mut rt, x, 214.);
+        {
+            click(&mut rt, 282., 214.);
             assert!(rt.state.settings.running.is_none());
             assert!(matches!(rt.state.settings.message, Some(Err(_))));
             assert_eq!(rt.state.settings.page, Page::Connection);
@@ -995,7 +1190,8 @@ mod tests {
     #[test]
     fn backing_out_of_an_edited_connection_restores_only_the_matching_secret() {
         let mut rt = runtime(panel(Some(profile())));
-        click(&mut rt, 80., 165.);
+        click(&mut rt, 80., 78.);
+        click(&mut rt, 80., 76.);
         assert_eq!(rt.state.settings.page, Page::Connection);
         press(&mut rt, Key::Text("x".into()));
         assert!(rt.state.settings.connection().is_err());
@@ -1003,7 +1199,7 @@ mod tests {
         rt.paste(format!("eavs-{}", "z".repeat(34)));
         rt.frame(0.016);
         click(&mut rt, 24., 30.);
-        assert_eq!(rt.state.settings.page, Page::Settings);
+        assert_eq!(rt.state.settings.page, Page::Providers);
         assert!(rt.state.settings.fields[KEY].text.is_empty());
         assert!(rt.state.settings.draft().unwrap() == profile());
         assert!(rt.state.draft.text.is_empty());
@@ -1031,5 +1227,170 @@ mod tests {
         );
         assert!(tx.send(Ok(Reply::Tested(Vec::new()))).is_err());
         assert!(rt.state.settings.message.is_none());
+    }
+
+    #[test]
+    fn detected_gateway_focuses_key_and_retry_restores_original_provider() {
+        let mut p = panel(Some(profile()));
+        p.settings.book.set_detected(vec![
+            crate::discovery::Candidate {
+                name: "Duplicate".into(),
+                url: "https://first.example.org:443/".into(),
+            },
+            crate::discovery::Candidate {
+                name: "Second".into(),
+                url: "https://second.example.org".into(),
+            },
+            crate::discovery::Candidate {
+                name: "Local".into(),
+                url: String::new(),
+            },
+        ]);
+        let mut rt = runtime(p);
+        click(&mut rt, 80., 78.);
+        click(&mut rt, 80., 130.);
+        assert_eq!(rt.state.settings.page, Page::Connection);
+        assert_eq!(
+            rt.state.settings.fields[URL].text,
+            "https://second.example.org"
+        );
+        assert!(rt.state.settings.connection().is_err());
+        rt.paste(format!("eavs-{}", "z".repeat(34)));
+        rt.frame(0.016);
+        press(&mut rt, Key::Enter);
+        assert_eq!(rt.state.settings.page, Page::Models(PROVIDER));
+        assert!(rt.state.settings.fields[MODEL].text.is_empty());
+        press(&mut rt, Key::Escape);
+        assert_eq!(rt.state.settings.page, Page::Connection);
+        press(&mut rt, Key::Escape);
+        assert_eq!(rt.state.settings.page, Page::Providers);
+        assert!(rt.state.settings.draft().unwrap() == profile());
+        click(&mut rt, 80., 182.);
+        rt.paste("local-key");
+        rt.frame(0.016);
+        assert!(rt.state.settings.fields[URL].text.is_empty());
+        assert_eq!(rt.state.settings.fields[KEY].text, "local-key");
+        assert!(rt.state.settings.running.is_none());
+    }
+
+    #[test]
+    fn switch_providers_and_remove_only_from_the_draft() {
+        let mut saved = profile();
+        saved.decision_provider = "fast".into();
+        saved.decision_model = "d3".into();
+        let mut rt = runtime(panel(Some(saved.clone())));
+        click(&mut rt, 80., 78.);
+        click(&mut rt, 80., 194.);
+        assert_eq!(rt.state.settings.kind, Kind::OpenAi);
+        rt.paste("http://127.0.0.1:8080");
+        rt.frame(0.016);
+        press(&mut rt, Key::Enter);
+        assert_eq!(rt.state.settings.page, Page::Models(PROVIDER));
+        click(&mut rt, 80., 170.);
+        rt.paste("local-chat");
+        rt.frame(0.016);
+        press(&mut rt, Key::Enter);
+        let direct = rt.state.settings.draft().unwrap();
+        assert_eq!(direct.model, "local-chat");
+        assert!(direct.key.is_empty() && direct.decision_model.is_empty());
+        click(&mut rt, 80., 78.);
+        click(&mut rt, 80., 78.);
+        assert!(rt.state.settings.draft().unwrap() == saved);
+        assert!(rt.state.settings.fields[KEY].text.is_empty());
+        click(&mut rt, 80., 78.);
+        click(&mut rt, 80., 130.);
+        assert!(rt.state.settings.draft().unwrap() == direct);
+        click(&mut rt, 80., 78.);
+        click(&mut rt, 289., 78.);
+        assert_eq!(rt.state.settings.page, Page::Remove(0));
+        click(&mut rt, 270., 170.);
+        assert_eq!(rt.state.settings.page, Page::Providers);
+        assert_eq!(rt.state.settings.book.index, Some(0));
+        assert!(rt.state.settings.draft().unwrap() == direct);
+        press(&mut rt, Key::Escape);
+        press(&mut rt, Key::Escape);
+        assert!(!rt.state.settings.open && rt.state.task.is_none());
+    }
+
+    #[test]
+    fn first_run_fetches_only_the_model_list_and_saves_selection() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+        use std::time::{Duration, Instant};
+
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", server.local_addr().unwrap());
+        let serve = thread::spawn(move || {
+            let (mut client, _) = server.accept().unwrap();
+            client
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let mut reader = BufReader::new(&client);
+            let mut head = String::new();
+            while !head.ends_with("\r\n\r\n") {
+                assert!(reader.read_line(&mut head).unwrap() > 0);
+            }
+            assert!(head.starts_with("GET /v1/models HTTP/1.1\r\n"));
+            assert!(!head.to_lowercase().contains("authorization:"));
+            let body = r#"{"data":[{"id":"local-chat"}]}"#;
+            write!(
+                client,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            )
+            .unwrap();
+        });
+        let mut rt = runtime(panel(None));
+        assert_eq!(rt.state.settings.page, Page::Providers);
+        click(&mut rt, 80., 142.);
+        assert_eq!(rt.state.settings.kind, Kind::OpenAi);
+        let root = std::env::temp_dir().join(format!("hyprdrv-picker-test-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        rt.state.settings.root = root.clone();
+        rt.paste(&url);
+        rt.frame(0.016);
+        assert!(rt.state.settings.running.is_none());
+        press(&mut rt, Key::Enter);
+        let limit = Instant::now() + Duration::from_secs(5);
+        while rt.state.settings.running.is_some() {
+            assert!(Instant::now() < limit);
+            thread::sleep(Duration::from_millis(2));
+            rt.frame(0.016);
+        }
+        assert_eq!(rt.state.settings.page, Page::Models(PROVIDER));
+        assert_eq!(
+            rt.state.settings.catalog.as_ref().unwrap().planners.len(),
+            1
+        );
+        serve.join().unwrap();
+        press(&mut rt, Key::Enter);
+        assert_eq!(rt.state.settings.page, Page::Settings);
+        assert!(preferences::load(&root).unwrap().is_none());
+        press(&mut rt, Key::Command('s'));
+        let chosen = preferences::load(&root).unwrap().unwrap();
+        assert_eq!(chosen.kind, Kind::OpenAi);
+        assert_eq!(chosen.base_url, url);
+        assert_eq!(chosen.model, "local-chat");
+        assert!(chosen.key.is_empty() && rt.state.task.is_none());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn choosing_a_saved_model_dismisses_inflight_lookup_without_probing() {
+        let mut p = panel(Some(profile()));
+        p.settings.show(Page::Models(PROVIDER));
+        let (send, reply) = mpsc::channel();
+        let (stop, _) = mpsc::channel();
+        p.settings.running = Some(Job {
+            fetching: true,
+            reply,
+            _stop: stop,
+        });
+        let mut rt = runtime(p);
+        press(&mut rt, Key::Enter);
+        assert_eq!(rt.state.settings.page, Page::Settings);
+        assert!(send.send(Ok(Reply::Models(catalog()))).is_err());
+        assert!(rt.state.settings.running.is_none());
     }
 }
