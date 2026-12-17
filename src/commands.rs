@@ -1,5 +1,4 @@
-//! A complete phrase can propose one fixed action. Only the separate
-//! confirmation handler may run the exact action that was shown.
+//! Fast paths for complete, unambiguous desktop commands.
 use std::process::{Command, Stdio};
 
 use crate::navigation::Move;
@@ -141,7 +140,7 @@ impl Action {
             App(bundle) => open.args(["-b", bundle]),
             Url(url) => open.arg(url),
             Navigate(_) => return Err("Navigation requires a checked window"),
-            Schedule => return Err("Calendar access requires separate review"),
+            Schedule => return Err("Use the calendar adapter for schedule requests"),
         };
         let status = open
             .stdin(Stdio::null())

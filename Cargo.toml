@@ -11,6 +11,10 @@ rune = { git = "https://github.com/anomalyco/rune", rev = "de2b16de8d165955bd387
 unicode-segmentation = "1.12"
 
 [target.'cfg(target_os = "macos")'.dependencies]
+cua-driver-sdk = { git = "https://github.com/trycua/cua", rev = "2afa50dc61564ebc4ea2c7cdb273303c52044c7b" }
+cua-driver-contract = { git = "https://github.com/trycua/cua", rev = "2afa50dc61564ebc4ea2c7cdb273303c52044c7b" }
+platform-macos = { git = "https://github.com/trycua/cua", rev = "2afa50dc61564ebc4ea2c7cdb273303c52044c7b" }
+tokio = { version = "1", features = ["rt-multi-thread", "time"] }
 block2 = "0.6"
 objc2-av-foundation = { version = "0.3", default-features = false, features = ["std", "AVCaptureDevice", "AVMediaFormat", "block2"] }
 cpal = "0.16"

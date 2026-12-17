@@ -214,18 +214,15 @@ impl Gateway {
         &self.route.model
     }
 
-    pub fn plan(&self, goal: &str, observations: &[String]) -> Result<Step, &'static str> {
-        if goal.len() > 512
-            || observations.len() > 8
-            || observations.iter().any(|o| o.len() > 16000)
-        {
-            return Err("The task needs a smaller observation.");
-        }
-        let reply = self.post(
-            &self.route.provider,
-            "chat/completions",
-            &planner::request(self.model(), goal, observations),
-        )?;
+    pub fn plan(
+        &self,
+        goal: &str,
+        observations: &[String],
+        image: Option<&str>,
+    ) -> Result<Step, &'static str> {
+        let local_time = chrono::Local::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, false);
+        let body = planner::request(self.model(), goal, &local_time, observations, image)?;
+        let reply = self.post(&self.route.provider, "chat/completions", &body)?;
         planner::parse(&reply)
     }
 
@@ -320,11 +317,12 @@ impl Gateway {
         }
         if !cancelled() {
             let start = Instant::now();
-            let result = self.plan(QUESTION, &[]).map(|p| match p {
+            let result = self.plan(QUESTION, &[], None).map(|p| match p {
                 Step::Act(a) => a.id,
-                Step::Inspect => "inspect",
-                Step::Find(_) => "find",
-                Step::Press(_) => "press",
+                Step::Observe { .. } => "observe",
+                Step::Launch(_) => "launch",
+                Step::Input(_) => "input",
+                Step::Wait => "wait",
                 Step::Answer(_) => "answer",
                 Step::Ask(_) => "ask",
             });
@@ -350,6 +348,19 @@ pub fn check() -> Result<(), String> {
         println!("{}  {} ms  {}", model, p.ms, p.result.unwrap_or_else(|e| e));
     }
     if probes.iter().any(|p| p.result.is_err()) {
+        match Gateway::fetch_models(&config()?, &api.route) {
+            Ok(catalog) => {
+                println!(
+                    "Scoped catalog lists {} planners and {} decision models.",
+                    catalog.planners.len(),
+                    catalog.decisions.len()
+                );
+                for m in catalog.planners.iter().take(12) {
+                    println!("Planner candidate   {} / {}", m.provider, m.model);
+                }
+            }
+            Err(e) => eprintln!("Model discovery failed. {e}"),
+        }
         return Err("Check failed. No actions ran.".into());
     }
     Ok(())

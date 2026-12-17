@@ -23,12 +23,17 @@ const STALE: &str = "Unknown or expired control. Inspect the window again.";
 const TTL: Duration = Duration::from_secs(60);
 const MAX_LINE: u64 = 4096;
 const MAX_RESULT: usize = 16_384;
+const MAX_GOAL: usize = 512;
 
 #[derive(Debug, Deserialize)]
 #[serde(tag = "op", rename_all = "lowercase", deny_unknown_fields)]
 pub(crate) enum Request {
     Catalog {
         id: u64,
+    },
+    Goal {
+        id: u64,
+        goal: String,
     },
     Inspect {
         id: u64,
@@ -55,6 +60,7 @@ impl Request {
     fn id(&self) -> u64 {
         match self {
             Self::Catalog { id }
+            | Self::Goal { id, .. }
             | Self::Inspect { id, .. }
             | Self::Act { id, .. }
             | Self::Press { id, .. } => *id,
@@ -63,6 +69,11 @@ impl Request {
 
     fn validate(&self) -> Result<()> {
         match self {
+            Self::Goal { goal, .. }
+                if goal.trim().is_empty() || goal.len() > MAX_GOAL || !plain(goal) =>
+            {
+                Err(INVALID)
+            }
             Self::Inspect { query, limit, .. }
                 if !(1..=40).contains(limit) || query.len() > 120 || !plain(query) =>
             {
@@ -78,8 +89,8 @@ impl Request {
 fn plain(s: &str) -> bool {
     !s.chars().any(|c| {
         c.is_control()
-            || matches!(c, '\u{061c}' | '\u{200b}'..='\u{200f}'
-        | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}')
+            || matches!(c, '\u{ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+        | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}' | '\u{e0000}'..='\u{e007f}')
     })
 }
 
@@ -96,7 +107,11 @@ fn catalog() -> Value {
         .iter()
         .map(|a| json!({"id": a.id, "label": a.label}))
         .collect();
-    json!({"version":1,"actions":actions,"review":"Run required for inspect, act and press","ref_ttl_seconds":TTL.as_secs()})
+    json!({
+        "version":1, "actions":actions, "ref_ttl_seconds":TTL.as_secs(),
+        "goal":{"max_bytes":MAX_GOAL, "review":"Run once for a goal. Extra review may be required for sensitive steps."},
+        "review":"Run required for inspect, act and press"
+    })
 }
 
 // Reject duplicate IDs, truncated input, embedded extra fields and oversized
@@ -162,7 +177,7 @@ pub(crate) fn start(
     let watch = cancelled.clone();
     let dismiss = present.clone();
     let mut previous = first.id();
-    // EOF revokes a pending review even when the worker is waiting for Run.
+    // EOF revokes both pending reviews and the running goal.
     let reader = thread::Builder::new()
         .name("Pi input".into())
         .spawn(move || {
@@ -277,6 +292,39 @@ fn observation(
     ))
 }
 
+fn truncate_result(text: &mut String) -> bool {
+    let truncated = text.len() > MAX_RESULT;
+    if truncated {
+        text.truncate(text.floor_char_boundary(MAX_RESULT));
+    }
+    truncated
+}
+
+// Approve this exact string, never a session or the next request. The
+// scrollable Rune proposal displays the entire goal before any model call.
+fn reviewed_goal(
+    worker: &Worker,
+    goal: &str,
+    run: impl FnOnce(&str) -> Result<String>,
+) -> Result<Value> {
+    let goal = goal.trim();
+    let local = if crate::retrieval::enabled() {
+        " Local vqtrs can rank labels."
+    } else {
+        ""
+    };
+    worker.review(
+        format!("Run automatically? EAVS may see app names and window text. Allow navigation, clicks and typing. Pi gets the result.{local} Scroll for full goal.\n\n{goal}"),
+        None,
+        None,
+    )?;
+    worker.alive()?;
+    let mut answer = run(goal)?;
+    worker.alive()?;
+    let truncated = truncate_result(&mut answer);
+    Ok(json!({"answer":answer,"truncated":truncated,"untrusted":true}))
+}
+
 impl Desktop {
     fn serve(&mut self, first: Request, receive: mpsc::Receiver<Request>) {
         let mut req = first;
@@ -354,6 +402,12 @@ impl Desktop {
         req.validate()?;
         match req {
             Request::Catalog { .. } => Ok(catalog()),
+            Request::Goal { goal, .. } => {
+                drop(previous);
+                reviewed_goal(&self.worker, &goal, |goal| {
+                    self.worker.run(goal, self.services, &mut None)
+                })
+            }
             Request::Inspect { query, limit, .. } => self.inspect(query, limit),
             Request::Press { r#ref, .. } => {
                 let screen = previous.ok_or(STALE)?;
@@ -398,10 +452,7 @@ impl Desktop {
                         self.worker.open(a)?,
                     )
                 };
-                let truncated = receipt.len() > MAX_RESULT;
-                if truncated {
-                    receipt.truncate(receipt.floor_char_boundary(MAX_RESULT));
-                }
+                let truncated = truncate_result(&mut receipt);
                 Ok(
                     json!({"action":a.id,"effect":effect,"receipt":receipt,"truncated":truncated,"untrusted":a.is_schedule()}),
                 )
@@ -424,6 +475,12 @@ mod tests {
     fn only_a_closed_set_of_requests_crosses_the_boundary() {
         for line in [
             r#"{"id":1,"op":"approve","run":true}"#,
+            r#"{"id":1,"op":"goal","goal":"Read this","approved":true}"#,
+            r#"{"id":1,"op":"goal","goal":"Read this","ref":"a"}"#,
+            r#"{"id":1,"op":"goal","goal":"Read this","goal":"Delete this"}"#,
+            r#"{"id":1,"op":"goal","goal":"Open\u202eSafari"}"#,
+            r#"{"id":1,"op":"goal","goal":"Read this\nOpen Safari"}"#,
+            r#"{"id":1,"op":"goal","goal":" "}"#,
             r#"{"id":1,"op":"act","action":"schedule.today","confirmed":true}"#,
             r#"{"id":1,"op":"act","action":"open.safari; ls"}"#,
             r#"{"id":1,"op":"act","action":"open.safari","action":"open.finder"}"#,
@@ -451,10 +508,65 @@ mod tests {
             .is_err()
         );
         assert!(parse(r#"{"op":"inspect","id":9,"query":"press","limit":40}"#, 7).is_ok());
+        let frame = |n| json!({"id":8,"op":"goal","goal":"ü".repeat(n)}).to_string();
+        assert!(parse(&frame(256), 7).is_ok());
+        assert!(parse(&frame(257), 7).is_err());
         for a in catalog()["actions"].as_array().unwrap() {
             let req = json!({"op":"act","id":1,"action":a["id"]});
             assert!(parse(&req.to_string(), 0).is_ok());
         }
+    }
+
+    #[test]
+    fn goal_review_discloses_the_full_input_and_cannot_authorize_another_goal() {
+        let (send, receive) = mpsc::channel();
+        let first = std::sync::OnceLock::new();
+        let worker = Worker {
+            cancelled: Arc::new(AtomicBool::new(false)),
+            output: Output::Pi(Arc::new(move |item| {
+                if let Some((review, reply)) = item {
+                    send.send(review.label).unwrap();
+                    let id = *first.get_or_init(|| review.id);
+                    reply.send((id, false)).unwrap();
+                }
+            })),
+        };
+        let goal = format!("{}xyz", "x".repeat(509));
+        let value = reviewed_goal(&worker, &goal, |requested| {
+            assert_eq!(requested, goal);
+            Ok(format!("{}€", "a".repeat(MAX_RESULT - 1)))
+        })
+        .unwrap();
+        let shown = receive.try_recv().unwrap();
+        assert!(shown.contains("EAVS") && shown.contains("Pi gets the result"));
+        assert!(shown.ends_with(&goal));
+        assert_eq!(value["untrusted"], true);
+        assert_eq!(value["truncated"], true);
+        assert_eq!(value["answer"].as_str().unwrap().len(), MAX_RESULT - 1);
+        assert_eq!(
+            reviewed_goal(&worker, "Different goal", |_| panic!("Stale approval ran")),
+            Err(super::super::EXPIRED)
+        );
+        assert!(receive.try_recv().unwrap().ends_with("Different goal"));
+        assert!(receive.try_recv().is_err());
+    }
+
+    #[test]
+    fn disconnect_even_with_a_matched_review_prevents_dispatch() {
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let worker = Worker {
+            cancelled: cancelled.clone(),
+            output: Output::Pi(Arc::new(move |item| {
+                if let Some((review, reply)) = item {
+                    cancelled.store(true, Ordering::Release);
+                    reply.send((review.id, false)).unwrap();
+                }
+            })),
+        };
+        assert_eq!(
+            reviewed_goal(&worker, "Test", |_| panic!("Disconnected Pi ran")),
+            Err(super::super::CANCEL)
+        );
     }
 
     #[test]
@@ -518,6 +630,19 @@ mod tests {
             Err(super::super::CANCEL)
         );
         assert_eq!(receive.try_recv().unwrap(), "Open Safari");
+        assert_eq!(
+            desktop.handle(Request::Goal {
+                id: 4,
+                goal: "Summarize this window".into()
+            }),
+            Err(super::super::CANCEL)
+        );
+        assert!(
+            receive
+                .try_recv()
+                .unwrap()
+                .ends_with("Summarize this window")
+        );
         assert!(receive.try_recv().is_err());
     }
 }

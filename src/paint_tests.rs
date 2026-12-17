@@ -101,6 +101,28 @@ fn compact_bar() {
     );
     capture(
         Panel {
+            review: Some(Review {
+                id: 2,
+                label: "Run automatically? Share app names and window text with planner via EAVS. Allow navigation, clicks and typing.\n\nFind yesterday’s invoice in Mail.".into(),
+                alternate: None,
+                point: None,
+            }),
+            ..ready()
+        },
+        "goal",
+    );
+    capture(
+        Panel {
+            task: Some(crate::driver::Task::synthetic().0),
+            focused: false,
+            executing: true,
+            progress: "Planning · Step 3 of 32".into(),
+            ..ready()
+        },
+        "progress",
+    );
+    capture(
+        Panel {
             answer: "Outlook default calendar · local times\nRecurring events may be missing. Verify in Outlook.\n09:30–10:00  Design review\n14:00–14:15  Team check-in".into(),
             ..ready()
         },

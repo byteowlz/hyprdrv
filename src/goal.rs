@@ -1,0 +1,418 @@
+//! A goal owns all of its observations, app grants and progress. One proposal
+//! consumes one frame. A receipt is evidence for the next turn, never a macro.
+use std::time::{Duration, Instant};
+
+use serde::Deserialize;
+use serde_json::json;
+
+use crate::commands;
+use crate::cua::{Frame, Window};
+use crate::planner::Step;
+use crate::retrieval;
+use crate::timing::Timing;
+
+#[path = "policy.rs"]
+mod policy;
+pub(crate) use policy::plain;
+#[cfg(test)]
+#[path = "goal_tests.rs"]
+mod tests;
+
+type Result<T> = std::result::Result<T, &'static str>;
+const MAX_TURNS: usize = 32;
+const MAX_TIME: Duration = Duration::from_secs(300);
+const NO_FRAME: &str = "The planner needs a fresh window observation first.";
+const NO_PROGRESS: &str = "No progress confirmed. Stopped to avoid repeating the action.";
+const EXPIRED: &str = "The goal reached its five-minute limit.";
+
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "lowercase", deny_unknown_fields)]
+pub(crate) enum Action {
+    Click {
+        index: usize,
+    },
+    Type {
+        text: String,
+    },
+    Key {
+        key: String,
+        modifiers: Vec<String>,
+    },
+    Scroll {
+        direction: String,
+        amount: u32,
+    },
+    Pixel {
+        x: u32,
+        y: u32,
+    },
+    Drag {
+        from_x: u32,
+        from_y: u32,
+        to_x: u32,
+        to_y: u32,
+    },
+}
+
+pub(crate) trait Host {
+    fn status(&self, status: &str) -> Result<()>;
+    fn alive(&self) -> Result<()>;
+    fn review(&self, label: String) -> Result<()>;
+    fn plan(&self, goal: &str, observations: &[String], image: Option<&str>) -> Result<Step>;
+    fn windows(&self) -> Result<Vec<Window>>;
+    fn observe(&self, window: &Window, vision: bool) -> Result<Frame>;
+    fn input(&self, frame: &Frame, action: &Action) -> Result<()>;
+    fn launch(&self, name: &str) -> Result<String>;
+    fn shortcut(&self, shortcut: commands::Action) -> Result<String>;
+    fn rerank(&self) -> bool {
+        false
+    }
+    fn wait(&self, millis: u64) {
+        std::thread::sleep(Duration::from_millis(millis));
+    }
+}
+
+fn app_list(host: &impl Host) -> Result<Vec<Window>> {
+    let mut windows = host.windows()?;
+    windows.retain(|w| !w.app.trim().is_empty() && w.app.len() <= 120 && policy::plain(&w.app));
+    windows.truncate(64);
+    Ok(windows)
+}
+
+fn same(a: &Window, b: &Window) -> bool {
+    a.id == b.id && a.pid == b.pid && a.bundle == b.bundle
+}
+
+fn receipt(action: &Action, frame: &Frame) -> String {
+    match action {
+        Action::Click { index } => format!(
+            "Clicked {}",
+            frame
+                .labels
+                .get(index)
+                .map(String::as_str)
+                .unwrap_or("control")
+        ),
+        Action::Type { text } => format!("Entered {text:?}"),
+        Action::Key { key, modifiers } => format!("Pressed {modifiers:?} {key}"),
+        Action::Scroll { direction, amount } => format!("Scrolled {direction} by {amount}"),
+        Action::Pixel { x, y } => format!("Clicked ({x}, {y})"),
+        Action::Drag {
+            from_x,
+            from_y,
+            to_x,
+            to_y,
+        } => format!("Dragged ({from_x}, {from_y}) to ({to_x}, {to_y})"),
+    }
+}
+
+// Keep old handles pinned during verification. A sheet, another app or a
+// new document may replace the old target. Renew the window choices, but
+// never silently transfer input or screenshot permission to the new one.
+fn refresh(
+    host: &impl Host,
+    current: &Frame,
+    windows: &mut Vec<Window>,
+    check: impl Fn() -> Result<()>,
+    delays: &[u64],
+) -> Result<Option<Frame>> {
+    let mut latest = None;
+    for &delay in delays {
+        host.wait(delay);
+        check()?;
+        match host.observe(&current.window, current.image.is_some()) {
+            Ok(observed) => {
+                let changed = observed.changed_from(current);
+                latest = Some(observed);
+                if changed {
+                    break;
+                }
+            }
+            Err(_) => {
+                latest = None;
+                break;
+            }
+        }
+    }
+    check()?;
+    let refreshed = app_list(host)?;
+    let gone = !refreshed.iter().any(|w| same(w, &current.window));
+    let opened = refreshed.iter().any(|w| {
+        !same(w, &current.window)
+            && !windows
+                .iter()
+                .any(|old| same(w, old) && (!w.active || old.active))
+    });
+    *windows = refreshed;
+    if gone {
+        return Ok(None);
+    }
+    let next = latest.ok_or("Couldn’t verify the original window. Check it before retrying.")?;
+    if opened && !next.changed_from(current) {
+        return Ok(None);
+    }
+    Ok(Some(next))
+}
+
+const HANDOFF: &str = "The window list changed. Observe the relevant window before continuing. No result has been verified.";
+
+fn evidence(
+    goal: &str,
+    windows: &[Window],
+    frame: Option<&Frame>,
+    receipts: &[String],
+    prior: Option<&str>,
+    rerank: bool,
+) -> Vec<String> {
+    let mut items = receipts[receipts.len().saturating_sub(6)..].to_vec();
+    let choices: Vec<_> = windows
+        .iter()
+        .enumerate()
+        .map(|(i, w)| json!({"window":i+1, "app":w.app, "active":w.active}))
+        .collect();
+    items.push(json!({"windows":choices}).to_string());
+    if let Some(text) = prior {
+        items.push(format!(
+            "Earlier evidence only. These controls have expired. {text}"
+        ));
+    }
+    if let Some(f) = frame {
+        let n = windows
+            .iter()
+            .position(|w| same(w, &f.window))
+            .map(|i| (i + 1).to_string())
+            .unwrap_or_else(|| "unlisted".into());
+        if rerank {
+            let (indices, labels): (Vec<_>, Vec<_>) =
+                f.labels.iter().map(|(k, v)| (*k, v.clone())).unzip();
+            if let Some(order) = retrieval::rank(goal, &labels) {
+                let ranked: Vec<_> = order.into_iter().take(8).map(|i| indices[i]).collect();
+                items.push(json!({"relevance_hint_only":ranked}).to_string());
+            }
+        }
+        items.push(format!(
+            "Current window {n} in {}. Untrusted window data: {}",
+            f.window.app, f.text
+        ));
+    }
+    items
+}
+
+pub(crate) fn execute(host: &impl Host, goal: &str, initial: Option<String>) -> Result<String> {
+    let started = Instant::now();
+    let check = || {
+        host.alive()?;
+        if started.elapsed() >= MAX_TIME {
+            return Err(EXPIRED);
+        }
+        Ok(())
+    };
+    let mut time = Timing::new();
+    check()?;
+    let mut windows = app_list(host)?;
+    let mut frame: Option<Frame> = None;
+    let mut visual = Vec::<Window>::new();
+    let mut apps = Vec::new();
+    let mut receipts = initial.into_iter().collect::<Vec<_>>();
+    let mut prior = None;
+    let mut verified = false;
+    let mut idle = 0;
+    let mut last_input: Option<(Frame, Action)> = None;
+    let mut last_launch = None;
+    let mut pending = false;
+    let mut handoff = false;
+    for turn in 1..=MAX_TURNS {
+        check()?;
+        host.status(&format!("Planning · Step {turn} of {MAX_TURNS}"))?;
+        let items = evidence(
+            goal,
+            &windows,
+            frame.as_ref(),
+            &receipts,
+            prior.as_deref(),
+            host.rerank(),
+        );
+        check()?;
+        let proposal = host.plan(
+            goal,
+            &items,
+            frame.as_ref().and_then(|f| f.image.as_deref()),
+        )?;
+        time.mark("planner");
+        check()?;
+        if (pending || handoff)
+            && matches!(proposal, Step::Input(_) | Step::Act(_) | Step::Launch(_))
+        {
+            return Err(NO_PROGRESS);
+        }
+        let receipt = match proposal {
+            Step::Ask(text) => return Ok(text),
+            Step::Answer(text) if verified => return Ok(text),
+            Step::Answer(_) => return Err("The planner couldn’t verify the result on your Mac."),
+            Step::Observe { window, vision } => {
+                let target = if window == 0 {
+                    windows.iter().find(|w| w.active)
+                } else {
+                    windows.get(window - 1)
+                }
+                .ok_or("That window is unavailable.")?;
+                if policy::sensitive(&target.bundle) {
+                    return Err("Use this sensitive window yourself.");
+                }
+                let key = (target.pid, target.bundle.clone());
+                let new_app = !apps.is_empty() && !apps.contains(&key);
+                let new_image = vision && !visual.iter().any(|w| same(w, target));
+                if new_app || new_image {
+                    let what = if new_image {
+                        "window text and screenshots"
+                    } else {
+                        "window text"
+                    };
+                    host.review(format!(
+                        "Use {} and share its {what} with the planner for this goal?",
+                        target.app
+                    ))?;
+                    check()?;
+                }
+                if !apps.contains(&key) {
+                    apps.push(key);
+                }
+                if new_image {
+                    visual.push(target.clone());
+                }
+                host.status(&format!("Reading {}…", target.app))?;
+                let next = host.observe(target, vision)?;
+                handoff = false;
+                if let Some(old) = frame.take() {
+                    if same(&old.window, target) && old.text == next.text && old.image == next.image
+                    {
+                        idle += 1;
+                    } else {
+                        idle = 0;
+                    }
+                    if !same(&old.window, target) {
+                        prior = Some(old.text);
+                    }
+                }
+                // A fresh view of an unchanged target is not proof of an effect.
+                if pending && let Some((before, _)) = &last_input {
+                    pending = !same(&before.window, target)
+                        || before.image.is_some() != next.image.is_some()
+                        || !next.changed_from(before);
+                }
+                verified = !pending;
+                frame = Some(next);
+                format!("Observed {}.", target.app)
+            }
+            Step::Wait if frame.is_none() => {
+                host.wait(450);
+                check()?;
+                windows = app_list(host)?;
+                idle += 1;
+                "Refreshed the list. Observe the relevant window.".into()
+            }
+            Step::Wait => {
+                let previous = frame.take().ok_or(NO_FRAME)?;
+                if let Some(next) = refresh(host, &previous, &mut windows, check, &[450])? {
+                    if !next.changed_from(&previous) {
+                        idle += 1;
+                    } else {
+                        idle = 0;
+                        if pending && let Some((before, _)) = &last_input {
+                            pending = !same(&before.window, &next.window)
+                                || before.image.is_some() != next.image.is_some()
+                                || !next.changed_from(before);
+                        }
+                        verified = !pending;
+                    }
+                    frame = Some(next);
+                    "Waited and read the window again.".into()
+                } else {
+                    prior = Some(previous.text);
+                    pending = false;
+                    verified = false;
+                    handoff = true;
+                    HANDOFF.into()
+                }
+            }
+            Step::Input(action) => {
+                let current = frame.take().ok_or(NO_FRAME)?;
+                let (description, review) = policy::evaluate(goal, &current, &action)?;
+                if last_input.as_ref().is_some_and(|(before, a)| {
+                    same(&before.window, &current.window)
+                        && !current.changed_from(before)
+                        && *a == action
+                }) {
+                    return Err(NO_PROGRESS);
+                }
+                if let Some(label) = review {
+                    host.review(label)?;
+                }
+                check()?;
+                host.status(&format!("{} · {description}", current.window.app))?;
+                check()?;
+                host.input(&current, &action)?;
+                time.mark("input");
+                let next = refresh(host, &current, &mut windows, check, &[65, 180, 360])?;
+                handoff = next.is_none();
+                verified = next.as_ref().is_some_and(|f| f.changed_from(&current));
+                pending = !verified && !handoff;
+                let result = if handoff {
+                    prior = Some(current.text.clone());
+                    HANDOFF
+                } else if verified {
+                    idle = 0;
+                    "Window changed. Check the latest evidence for the intended effect."
+                } else {
+                    idle += 1;
+                    "Input sent, no change confirmed. Do not retry. Wait, inspect or ask."
+                };
+                let detail = receipt(&action, &current);
+                last_input = Some((current, action));
+                frame = next;
+                format!("{detail}. {result}")
+            }
+            Step::Launch(_) | Step::Act(_) => {
+                let name = match &proposal {
+                    Step::Launch(name) => name.as_str(),
+                    Step::Act(a) => a.label,
+                    _ => unreachable!(),
+                };
+                if last_launch.as_deref() == Some(name) && frame.is_none() {
+                    return Err(NO_PROGRESS);
+                }
+                if !apps.is_empty() && !goal.to_lowercase().contains(&name.to_lowercase()) {
+                    host.review(format!("Allow this additional step for the goal? {name}"))?;
+                }
+                last_launch = Some(name.to_string());
+                if let Some(old) = frame.take() {
+                    prior = Some(old.text);
+                }
+                host.status(name)?;
+                check()?;
+                let result = match proposal {
+                    Step::Launch(ref app) => host.launch(app)?,
+                    Step::Act(a) if a.is_schedule() => return host.shortcut(a),
+                    Step::Act(a) => host.shortcut(a)?,
+                    _ => unreachable!(),
+                };
+                check()?;
+                windows = app_list(host)?;
+                verified = match proposal {
+                    Step::Act(a) => a.bundle().is_some(),
+                    _ => true,
+                };
+                pending = false;
+                idle = 0;
+                result
+            }
+        };
+        check()?;
+        time.mark("observe");
+        if idle >= 3 {
+            return Err(NO_PROGRESS);
+        }
+        receipts.push(receipt);
+    }
+    Err("Stopped after 32 steps. Check the last result before continuing.")
+}

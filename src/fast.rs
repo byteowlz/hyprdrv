@@ -1,5 +1,4 @@
-//! One text-only System One question. An action is a proposal for the same
-//! review as the planner, never an instruction to dispatch.
+//! Text-only System One routing for short, single-action requests.
 use serde_json::{Map, Value, json};
 
 use crate::commands::{ACTIONS, Action};

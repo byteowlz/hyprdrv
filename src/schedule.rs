@@ -1,5 +1,5 @@
-//! Pick a calendar for review without opening it. After confirmation read
-//! only that source. An unavailable source never triggers a second provider.
+//! Choose one calendar for a submitted goal. Single Pi operations can
+//! review the source before opening it. Never silently try another account.
 use std::io::{ErrorKind, Read};
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;

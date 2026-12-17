@@ -163,7 +163,7 @@ fn parse(result: &Value) -> Result<Option<Action>, &'static str> {
     if (total - 1.).abs() > 0.001 || best < other {
         return Err(INVALID);
     }
-    // Local suggestion thresholds only. Execution requires independent review.
+    // The caller restricts this fast path to single-action requests.
     if choice == REFUSE || best < 0.60 || best - other < 0.25 {
         return Ok(None);
     }

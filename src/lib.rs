@@ -4,6 +4,8 @@ mod catalog;
 #[cfg(target_os = "macos")]
 mod commands;
 #[cfg(target_os = "macos")]
+mod cua;
+#[cfg(target_os = "macos")]
 mod decide;
 #[cfg(target_os = "macos")]
 mod driver;
@@ -11,6 +13,8 @@ mod driver;
 mod fast;
 #[cfg(target_os = "macos")]
 mod gateway;
+#[cfg(target_os = "macos")]
+mod goal;
 #[cfg(target_os = "macos")]
 mod navigation;
 #[cfg(target_os = "macos")]
@@ -41,8 +45,9 @@ use model::Services;
 
 const HELP: &str = "hyprdrv   Ask a desktop assistant
 
-  hyprdrv [talk]                    Show the command overlay (Ctrl+Option+Space)
+  hyprdrv [talk]                    Show the goal overlay (Ctrl+Option+Space)
   hyprdrv agent                     Serve a Pi session over stdin/stdout with native review
+  hyprdrv check-desktop             Check Cua and Mac permissions without reading a window
   hyprdrv check-models              Test configured inference routes without taking action
   hyprdrv talk --check              Check eaRS without opening the microphone
   hyprdrv guide                     Run the macOS guide (Ctrl+Option+Space)
@@ -50,7 +55,7 @@ const HELP: &str = "hyprdrv   Ask a desktop assistant
   hyprdrv guide --check             Test registration and quit without reading any window
 
 Open Settings with Cmd+, to configure EAVS and fetch models.
-Type your goal and press Return. Review each proposed step and click Run.
+Type a goal and press Return. Shortcuts run immediately. Approve a desktop goal once.
 Hold Space to give a command through eaRS. Release to submit. Esc cancels. Cmd+Q quits.
 
 In guide mode, type a control name. Tab and Shift+Tab cycle matches. Esc dismisses the guide.
@@ -69,6 +74,20 @@ pub fn run(services: Services) -> Result<(), String> {
         }
         #[cfg(target_os = "macos")]
         Some("agent") if args.next().is_none() => talk::run_agent(services),
+        #[cfg(target_os = "macos")]
+        Some("check-desktop") if args.next().is_none() => {
+            let _driver = cua::Driver::new(Default::default())?;
+            let permissions = cua_driver_sdk::current_mac_os_permission_status();
+            println!(
+                "Cua runtime ready. Accessibility = {}. Screen Recording = {}.",
+                permissions.accessibility, permissions.screen_recording
+            );
+            if permissions.accessibility {
+                Ok(())
+            } else {
+                Err("Allow Accessibility for the application you run.".to_string())
+            }
+        }
         #[cfg(target_os = "macos")]
         Some("check-models") if args.next().is_none() => gateway::check(),
         #[cfg(target_os = "macos")]

@@ -15,7 +15,7 @@
     <key>CFBundleName</key>
     <string>hyprdrv</string>
     <key>NSAppleEventsUsageDescription</key>
-    <string>Open your Outlook calendar and read today’s appointments when you approve a schedule check.</string>
+    <string>Open your Outlook calendar and read today’s appointments when you request your schedule.</string>
     <key>NSMicrophoneUsageDescription</key>
     <string>Transcribe your speech with the local eaRS server when you start a recording.</string>
 </dict>

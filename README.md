@@ -1,14 +1,16 @@
 # hyprdrv
 
-A Mac desktop assistant written in Rust with a Rune overlay. Bring it up
-over the app you’re using. **Hold Space**, say what you want, then release.
-You can also type a goal and press **Return**. Review the
-next step and click **Run**. Use **Esc** to stop.
+Give your Mac a goal in a Rune overlay. **Hold Space**, say what you
+want and release, or type the goal and press **Return**. Local shortcuts
+run directly. For a general task, review the goal once. hyprdrv uses the
+[Cua Rust SDK](https://github.com/trycua/cua/tree/main/libs/cua-driver/rust)
+in-process to read windows, send input to a particular window and check
+what changed. The EAVS planner decides the next step from fresh evidence.
 
 ## Start
 
 Use a Metal-capable Mac, Rust (tested with 1.97), Git and macOS Command Line
-Tools. The first build fetches the pinned Rune revision and crates.
+Tools. The first build fetches the pinned Rune and Cua revisions and crates.
 
 ```sh
 git clone https://github.com/byteowlz/hyprdrv.git
@@ -18,56 +20,91 @@ cargo run --locked
 
 With Just, `just app` builds an ad-hoc signed local application at
 `target/hyprdrv.app`. Open it from Finder. Use **Control + Option + Space**
-to hide or show the overlay. **Command + Q** quits while it has focus.
-The microphone stays off until you choose to record. If an app takes
-focus during a step, click the overlay to resume. The first click returns
-focus. The shortcut can still cancel a task from another app.
+to show the overlay or **stop a running task** from another app. **Esc**
+cancels while the bar has focus. **Command + Q** quits while focused.
+Click the overlay to refocus it if an app activation interrupts a review.
+
+1. In macOS **System Settings → Privacy & Security → Accessibility**, allow
+   the app or terminal you run. Relaunch it after granting access. For
+   optional screenshots, allow Screen Recording as well.
+2. In hyprdrv press **Command + ,**, set up [EAVS](#configure-eavs) and
+   select an available chat planner. A decision model alone cannot plan a
+   multi-step goal. Choose an image-capable planner for visual work.
+3. Try a read-only goal on a document you can share with your planner,
+   such as “Summarize the visible section of the document in TextEdit.”
+   Click **Run** on the goal. The bar shows progress and **Stop**.
+
+`cargo run --locked -- check-desktop` checks the embedded driver and the
+caller's Mac permissions without reading a window. An installed app and
+a process launched from a terminal may have different permissions.
+`cargo run --locked -- check-models` tests the selected model routes
+without desktop data and reports scoped candidates on failure.
 
 ## Ask for a result
 
-* **What’s today’s schedule?** Review the proposed calendar. **Tab** changes
-  sources when both are available. **Run** opens the day and requests times
-  and titles. In voice and typed mode, results stay in the overlay and are
-  never sent to the planner. Pi mode has a separate sharing prompt.
-* **Bring Safari forward.** The app requests activation and checks which
-  application actually came to the front.
-* **Next tab**, **zoom in** or **scroll down** request native navigation.
-  hyprdrv checks that the same control and window still exist before acting.
-  When it cannot confirm a change, it stops.
-* **Find Export** outlines a matching control. It does not activate it.
+* **What’s today’s schedule?** uses the preferred available calendar.
+  hyprdrv favors Outlook when installed, except when a supported browser
+  is in front and Google access via `gog` is available. If no direct Google
+  reader is installed, it opens the day in the browser. With a planner
+  configured it can then request desktop access to inspect that page.
+* **Bring Safari forward** requests activation and checks the front app.
+* **Find yesterday’s invoice in Mail and tell me the total** goes to the
+  general planner. Success depends on what the app exposes, whether the
+  invoice is accessible and the selected model. A screenshot may be
+  needed to read the visible part of an attachment.
+* **Highlight Export** only outlines a matching control. The separate
+  keyboard guide also stays read-only.
 
-Outlook for Mac needs Automation permission. It reads the default account’s
-default calendar. Its scripting interface can omit recurring meetings, so
-check the opened calendar. An empty Outlook result is inconclusive. The
-Google option opens the day in your default browser. A configured
-`gog` installation can read the primary Google calendar. Its account can
-differ from the browser login. Without that integration the browser opens
-and the assistant reports that it couldn’t read events. Choosing a calendar
-does not authorize trying another account.
+Outlook needs Automation permission and reads the default calendar on the
+default account. Recurring meetings can be missing. An empty Outlook
+result is inconclusive. The `gog` account can differ from the browser login.
+Direct calendar results stay in the overlay for typed and spoken goals.
+For a desktop goal, text in an observed calendar window can reach EAVS.
 
-For window inspection and navigation, allow the app or launching terminal
-under **System Settings → Privacy & Security → Accessibility**, then restart
-if needed. Some apps lack usable native controls. Scans are bounded to 2,048
-nodes and 256 controls. The app uses Accessibility labels and frames. It
-doesn’t stream screenshots, capture editable field values, or automate by
-guessing mouse coordinates.
+## What Run allows
+
+Run approves one desktop goal for up to 32 planner turns and five minutes.
+The planner gets open app names and bounded text from selected windows,
+including readable field values, document content and control labels. The
+first app is covered by the goal review. Additional apps and the first
+screenshot of each window prompt separately. Once approved, visual mode
+can refresh that window’s image on subsequent steps. The model provider
+can receive and log these observations. Use trusted providers and close
+unrelated sensitive content.
+
+The driver targets one process and window at a time. It can launch apps
+by name, click live controls, type into focused editable fields, send
+supported keys and scroll. Pixel clicks and drags use a fresh matching
+window image. Input is checked again before dispatch. The planner sees
+the updated state after input. An unresolved effect stops further input
+unless a fresh observation shows a change. A change alone cannot establish
+that the model interpreted the result correctly.
+
+Routine navigation and literal text from the goal can run without further
+clicks. hyprdrv asks again for unfamiliar buttons, recognized consequential
+actions such as Send or Delete, generated text, unlabelled clicks and
+drags. This classification depends on app-provided labels and roles and
+can make mistakes. Known sensitive windows and detected password fields
+are blocked. Use supervision for important tasks. Some apps lack usable
+Accessibility data or reject targeted background input. There is no
+fallback to global mouse or keyboard control.
 
 ## Use the Mac from Pi
 
-With the Pi coding agent installed on the same Mac, run `just install-pi`
-from this checkout. Start Pi or enter `/reload` in an existing session.
-Try “Use hyprdrv to check today’s schedule” or “Use hyprdrv to open Safari
-and find the sidebar button.” Check the **Pi** request on your Mac. Click
-the panel if it needs focus, then **Run** to approve that one step. **Esc**
-or **Cancel** declines. A review expires after 30 seconds.
+With Pi on the same Mac, run `just install-pi` and start Pi or enter
+`/reload`. Ask Pi to delegate a complete task to hyprdrv. Review the
+**Pi** goal in the overlay. After approval, the same Rust loop handles
+the task through hyprdrv’s configured EAVS route. Pi receives the final
+text, which can include a question or partial result. Cancel from Pi
+while the helper is active. The extension times out after six minutes.
 
-The extension registers one sequential tool named `hyprdrv`. Pi chooses
-the steps. The Rust helper skips EAVS and speech and never registers the
-voice shortcut. It starts on demand and keeps a private stdio pipe for the
-Pi session. No network listener or desktop daemon is required.
+Individual inspect, act and press operations still require their own
+review. Those operations skip EAVS. The helper starts on demand with
+a private stdio pipe, no listener, microphone or global shortcut.
 
 | Tool arguments | Result |
 | --- | --- |
+| `{"op":"goal","goal":"Find invoices in Mail and summarize the latest one"}` | Approve the goal once. Receive an untrusted text result after the routine steps. |
 | `{"op":"catalog"}` | List the exact action IDs without opening a window or reading the desktop. |
 | `{"op":"act","action":"schedule.today"}` | Review the calendar source and share today's times and event titles with Pi. A browser-only result explicitly says no events were read. |
 | `{"op":"act","action":"open.safari"}` | Check that the requested app reached the foreground. Other action IDs cover native navigation and fixed destinations. |
@@ -83,8 +120,8 @@ that already ran. Do not retry it automatically.
 
 Approved results enter the Pi conversation and can reach its model
 provider and session logs. Treat labels and event titles as untrusted
-data. The tool has no approval operation, free-form typing, arbitrary
-URLs, shell commands or coordinate clicks. Other Pi tools retain their
+data. Pi cannot supply an approval, raw input event or shell command through
+this tool. Other Pi tools retain their
 own permissions. Cancelling Pi cannot undo an action already sent.
 
 The installer copies the extension to
@@ -135,7 +172,7 @@ return result.stopReason === "stop" && ids.includes(id) ? id : "abstain"
 Use the smallest relevant state. A classifier can receive the data in
 `state` through a different provider from the chat model. Keep private
 observations out of it unless explicitly authorized. Run desktop requests
-one at a time. Every effect still requires a separate **Run** click.
+one at a time. Use `goal` for one complete task.
 
 ### Other local clients
 
@@ -144,15 +181,17 @@ Send the same tool arguments as one UTF-8 JSON object per line, adding a
 strictly increasing positive integer `id`. Wait for the matching
 `{"id":1,"ok":true,"result":{…}}` or `{"id":1,"ok":false,"error":"…"}`
 before sending the next request. Malformed input, duplicate IDs and
-lines over 4 KiB close the session. Closing the pipe cancels pending review.
+lines over 4 KiB close the session. Closing the pipe cancels pending review and stops later steps.
 
 ## Decisions and planning
 
-Common requests resolve locally. For other goals, an optional [EAVS](https://github.com/byteowlz/eavs)
-route can ask a decision model to choose a single action, refuse, or hand
-the task to a planner. The decision model sees up to five relevant actions
-plus the two routing choices. The planner retains the full tool catalog.
-A score of 0.85 is a provisional routing threshold, never permission to act.
+Exact shortcuts avoid inference. Short single-action requests can go to
+an optional decision model through [EAVS](https://github.com/byteowlz/eavs).
+It chooses from up to five relevant shortcuts, refusal or planning.
+The provisional routing threshold is 0.85. More complex goals bypass
+this shortcut ballot. The planner receives a fresh choice of windows,
+recent action receipts and the latest observation. Window text and images
+are treated as untrusted data.
 
 ### Configure EAVS
 
@@ -212,20 +251,12 @@ Without EAVS, a locally installed `~/.cargo/bin/dcsnmkr` can suggest single
 actions for eligible requests using an already cached D3 Lite checkpoint.
 Cold CPU launches can be slow. The general planner requires EAVS.
 
-The planner can request the current window’s control labels, point to a
-control, propose a supported native navigation button or action, ask a
-question, or return an answer. Sharing labels requires review. Optional
-`HYPRDRV_VQTRS_PORT` orders labels via a trusted local vqtrs reranker with a
-120 ms deadline. It receives the goal and control labels. The planner gets
-bounded context with original indices. A button proposal must reference a
-pressable index from that exact observation. Every new action requires a
-fresh click on **Run**. A pending review expires in 30 seconds.
-
-A goal is bounded to six steps. Cancellation prevents later steps and
-discards pending replies. It can’t recall an already submitted request or
-undo a dispatched action. The app has no general shell, arbitrary typing,
-payment, or message-sending tool. Use `HYPRDRV_TIMING=1` for phase times
-without request content.
+Optional `HYPRDRV_VQTRS_PORT` sends the goal and control labels to the
+local vqtrs reranker with a 120 ms deadline. Its ranking is a hint.
+A pending review expires after 30 seconds. Cancellation prevents later
+steps and discards pending replies. It can’t recall an already submitted
+request or undo a dispatched action. Use `HYPRDRV_TIMING=1` for phase
+times without request content.
 
 ## Voice
 
@@ -246,7 +277,7 @@ hyprdrv doesn’t identify speakers. Anyone audible while the microphone
 is active can influence the request. Only the completed, acknowledged
 transcript goes through the same command router as typed goals. This may
 send the text to configured model providers. Partial text stays in the
-overlay. **Run** remains a separate physical gesture for each action.
+overlay. A completed voice command can run a shortcut immediately.
 
 ## Keyboard guide
 

@@ -54,6 +54,8 @@ struct Panel {
     services: Services,
     draft: TextEdit,
     task: Option<Task>,
+    #[cfg(test)]
+    submitted: Option<std::sync::mpsc::Sender<String>>,
     progress: String,
     review: Option<Review>,
     agent_mode: bool,
@@ -105,6 +107,8 @@ impl Panel {
         *self = Self {
             draft,
             agent_mode: self.agent_mode,
+            #[cfg(test)]
+            submitted: self.submitted.clone(),
             requested_height: self.requested_height.clone(),
             overlay: self.overlay.clone(),
             focused: self.focused,
@@ -137,9 +141,18 @@ impl Panel {
         if spoken {
             self.transcript = goal.clone();
         }
+        // UI tests must never start a live desktop operation.
+        #[cfg(test)]
+        if let Some(submitted) = &self.submitted {
+            let _ = submitted.send(goal);
+            self.task = Some(Task::synthetic().0);
+            self.executing = true;
+            return;
+        }
         match Task::start(goal, self.services, self.wake.clone()) {
             Ok(job) => {
                 self.task = Some(job);
+                self.executing = true;
                 self.progress = "Understanding your request…".into();
                 tx.wake_after(FRAME);
             }
@@ -415,7 +428,7 @@ fn view(s: &Panel, _: &mut Cx<Panel>) -> El {
     {
         handle.resize(size);
     }
-    if !s.accepts_input() {
+    if !s.accepts_input() && (s.task.is_none() || s.review.is_some()) && s.message().is_none() {
         // App activation can take keys away. A click to refocus is never a Run.
         return bar::resume(s.agent_mode);
     }
@@ -576,6 +589,7 @@ mod tests {
     fn ready() -> Panel {
         let mut p = Panel {
             focused: true,
+            submitted: Some(std::sync::mpsc::channel().0),
             visible: Arc::new(AtomicBool::new(true)),
             ..Default::default()
         };
@@ -748,32 +762,25 @@ mod tests {
     }
 
     #[test]
-    fn typed_goal_proposes_no_effect_then_escape_cancels() {
+    fn submitted_goal_survives_app_activation_and_escape_stops_it() {
+        let (send, receive) = std::sync::mpsc::channel();
         let mut panel = Panel {
-            focused: true,
-            visible: Arc::new(AtomicBool::new(true)),
-            ..Default::default()
+            submitted: Some(send),
+            ..ready()
         };
         let mut tx = Tx::default();
         for c in "open Safari".chars() {
             panel.key(&event(Key::Text(c.to_string())), &mut tx);
         }
-        assert_eq!(panel.draft.text, "open Safari");
+        assert!(receive.try_recv().is_err());
         panel.key(&event(Key::Enter), &mut tx);
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while panel.review.is_none() && Instant::now() < deadline {
-            panel.poll_task(&mut tx);
-            std::thread::sleep(Duration::from_millis(1));
-        }
-        let review = panel.review.as_ref().unwrap();
-        assert_eq!(review.label, "Open Safari");
-        let id = review.id;
-        panel.confirm(id + 1, false, &mut tx);
-        panel.key(&event(Key::Enter), &mut tx);
-        assert!(panel.review.is_some());
+        assert_eq!(receive.try_recv().unwrap(), "open Safari");
+        panel.focus(false, &mut tx);
+        assert!(panel.task.is_some());
+        panel.focus(true, &mut tx);
         panel.key(&event(Key::Escape), &mut tx);
         assert!(panel.task.is_none());
-        assert!(panel.review.is_none());
+        assert!(receive.try_recv().is_err());
     }
 
     #[test]
@@ -810,6 +817,7 @@ mod tests {
             phase: Phase::Starting,
             held: true,
             focused: true,
+            submitted: Some(std::sync::mpsc::channel().0),
             visible: Arc::new(AtomicBool::new(true)),
             ..Default::default()
         };
@@ -823,6 +831,8 @@ mod tests {
     #[test]
     fn release_finalizes_once_and_escape_clears_text() {
         let (mut rt, signal, tx) = active();
+        let (send, receive) = std::sync::mpsc::channel();
+        rt.state.submitted = Some(send);
         tx.send(Update::Listening).unwrap();
         tx.send(Update::Preview("first".into())).unwrap();
         rt.frame(0.032);
@@ -839,12 +849,8 @@ mod tests {
         assert!(matches!(rt.state.phase, Phase::Finalized));
         rt.frame(0.001);
         assert!(rt.state.task.is_some());
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while rt.state.review.is_none() && Instant::now() < deadline {
-            rt.state.poll_task(&mut Tx::default());
-            std::thread::sleep(Duration::from_millis(1));
-        }
-        assert_eq!(rt.state.review.as_ref().unwrap().label, "Open Safari");
+        assert_eq!(receive.try_recv().unwrap(), "Open Safari");
+        assert!(receive.try_recv().is_err());
         assert!(rt.state.recording.is_none());
         assert_eq!(signal.try_recv(), Err(TryRecvError::Disconnected));
         rt.key(event(Key::Escape));

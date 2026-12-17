@@ -24,7 +24,7 @@ fn height_for(value: &str, width: f32) -> f32 {
 
 impl Panel {
     pub(super) fn size(&self) -> (f32, f32) {
-        if !self.accepts_input() {
+        if !self.accepts_input() && self.message().is_none() {
             return SIZE;
         }
         let h = if self.settings.open {
@@ -46,7 +46,7 @@ impl Panel {
         (SIZE.0, h)
     }
 
-    fn message(&self) -> Option<(&'static str, &str)> {
+    pub(super) fn message(&self) -> Option<(&'static str, &str)> {
         if let Phase::Error(reason) = self.phase {
             Some(("Stopped", reason))
         } else if !self.answer.is_empty() {

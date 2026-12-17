@@ -80,7 +80,7 @@ async function exercise(pi, check, codeMode = false) {
 
 // Script just the two model turns. Let Pi validate, dispatch and deliver
 // the real tool result through its normal agent loop.
-async function agentLoop(session, code) {
+async function agentLoop(session, code, expected = /schedule\.today/) {
   const local = createRequire(sdk);
   const load = name => {
     const file = local.resolve.paths(name).map(dir => join(dir, "@earendil-works", name, "dist/index.js")).find(existsSync);
@@ -116,7 +116,7 @@ async function agentLoop(session, code) {
   assert.equal(turn, 2);
   assert.equal(results.length, 1);
   assert.equal(results[0].isError, false, JSON.stringify(results[0].content));
-  assert.match(JSON.stringify(results[0].content), /schedule\.today/);
+  assert.match(JSON.stringify(results[0].content), expected);
 }
 
 async function synthetic(call, shutdown) {
@@ -127,19 +127,33 @@ async function synthetic(call, shutdown) {
   await assert.rejects(call({ op: "inspect", limit: 41 }), /Invalid fields/);
   await assert.rejects(call({ op: "press", ref: "x", confirm: true }), /Invalid fields/);
   await assert.rejects(call({ op: "act", action: "open.safari", query: "x" }), /Invalid fields/);
+  for (const goal of [undefined, "", "   ", "ü".repeat(257), "test\nrun", "\u202e", "\u200b"]) {
+    await assert.rejects(call({ op: "goal", goal }), /Invalid fields/);
+  }
+  await assert.rejects(call({ op: "goal", goal: "Read a window", approved: true }), /Invalid fields/);
+  await assert.rejects(call({ op: "goal", goal: "Read a window", action: "open.safari" }), /Invalid fields/);
   const next = await call({ op: "inspect", query: "€".repeat(40), limit: 1 });
   assert.deepEqual(JSON.parse(next.content[0].text), { pid: first.pid, id: 2 });
-  assert.equal((await call({ op: "press", ref: "denied" })).isError, true);
+  const task = "ü".repeat(256);
+  const done = await call({ op: "goal", goal: task });
+  assert.deepEqual(JSON.parse(done.content[0].text), { answer: task, untrusted: true, truncated: false });
+  assert.equal((await call({ op: "goal", goal: "denied" })).isError, true);
   assert.notEqual((await catalog()).pid, first.pid);
+  const before = await catalog();
+  assert.equal((await call({ op: "press", ref: "denied" })).isError, true);
+  assert.notEqual((await catalog()).pid, before.pid);
   for (const query of ["wrong-id", "extra-line", "oversize"]) {
     await assert.rejects(call({ op: "inspect", query }), /did not confirm/);
   }
-  const cancel = new AbortController();
-  const pending = assert.rejects(call({ op: "inspect", query: "hold" }, cancel.signal), /did not confirm/);
-  await assert.rejects(catalog(), /already in progress/);
-  cancel.abort();
-  await pending;
-  await catalog();
+  for (const args of [{ op: "inspect", query: "hold" }, { op: "goal", goal: "hold" }]) {
+    const active = await catalog();
+    const cancel = new AbortController();
+    const pending = assert.rejects(call(args, cancel.signal), /did not confirm/);
+    await assert.rejects(catalog(), /already in progress/);
+    cancel.abort();
+    await pending;
+    assert.notEqual((await catalog()).pid, active.pid);
+  }
   const stale = assert.rejects(call({ op: "inspect", query: "hold" }), /did not confirm/);
   await shutdown();
   await stale;
@@ -153,15 +167,19 @@ try {
   writeFileSync(helper, String.raw`#!/usr/bin/env node
 if (process.argv.length !== 3 || process.argv[2] !== "agent") process.exit(1);
 require("node:readline").createInterface({ input: process.stdin }).on("line", line => {
-  const { id, query, ref } = JSON.parse(line);
-  if (query === "hold") return;
+  const { id, op, query, ref, goal } = JSON.parse(line);
+  if (query === "hold" || goal === "hold") return;
   if (query === "oversize") return process.stdout.write("x".repeat(65537));
-  const reply = ref === "denied" ? { id, ok: false, error: "denied" }
+  const reply = ref === "denied" || goal === "denied" ? { id, ok: false, error: "denied" }
+    : op === "goal" ? { id, ok: true, result: { answer: goal, untrusted: true, truncated: false } }
     : { id: query === "wrong-id" ? id + 1 : id, ok: true, result: { pid: process.pid, id } };
   process.stdout.write(JSON.stringify(reply) + (query === "extra-line" ? "\n{}\n" : "\n"));
 });
 `, { mode: 0o700 });
   await exercise(pi, synthetic);
+  await exercise(pi, async (_call, _shutdown, session) => {
+    await agentLoop(session, 'return await tools.hyprdrv({ op: "goal", goal: "Summarize this window" });', /Summarize this window/);
+  }, true);
   console.log("Pi", pi.VERSION, "session and synthetic transport passed");
   if (binary) {
     assert.ok(isAbsolute(binary), "HYPRDRV_TEST_BIN must be absolute");
@@ -178,7 +196,9 @@ require("node:readline").createInterface({ input: process.stdin }).on("line", li
         });
         return result.answers.action.choice;
       `);
-      assert.match((await call({ op: "catalog" })).content[0].text, /"schedule\.today"/);
+      const catalog = (await call({ op: "catalog" })).content[0].text;
+      assert.match(catalog, /"schedule\.today"/);
+      assert.equal(JSON.parse(catalog).goal.max_bytes, 512);
       assert.equal((await call({ op: "act", action: "unknown.test" })).isError, true);
       assert.equal((await call({ op: "press", ref: "stale" })).isError, true);
     }, true);
