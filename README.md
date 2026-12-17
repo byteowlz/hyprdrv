@@ -27,7 +27,8 @@ focus. The shortcut can still cancel a task from another app.
 
 * **What’s today’s schedule?** Review the proposed calendar. **Tab** changes
   sources when both are available. **Run** opens the day and requests times
-  and titles. Results stay in the overlay and are never sent to the planner.
+  and titles. In voice and typed mode, results stay in the overlay and are
+  never sent to the planner. Pi mode has a separate sharing prompt.
 * **Bring Safari forward.** The app requests activation and checks which
   application actually came to the front.
 * **Next tab**, **zoom in** or **scroll down** request native navigation.
@@ -50,6 +51,100 @@ if needed. Some apps lack usable native controls. Scans are bounded to 2,048
 nodes and 256 controls. The app uses Accessibility labels and frames. It
 doesn’t stream screenshots, capture editable field values, or automate by
 guessing mouse coordinates.
+
+## Use the Mac from Pi
+
+With the Pi coding agent installed on the same Mac, run `just install-pi`
+from this checkout. Start Pi or enter `/reload` in an existing session.
+Try “Use hyprdrv to check today’s schedule” or “Use hyprdrv to open Safari
+and find the sidebar button.” Check the **Pi** request on your Mac. Click
+the panel if it needs focus, then **Run** to approve that one step. **Esc**
+or **Cancel** declines. A review expires after 30 seconds.
+
+The extension registers one sequential tool named `hyprdrv`. Pi chooses
+the steps. The Rust helper skips EAVS and speech and never registers the
+voice shortcut. It starts on demand and keeps a private stdio pipe for the
+Pi session. No network listener or desktop daemon is required.
+
+| Tool arguments | Result |
+| --- | --- |
+| `{"op":"catalog"}` | List the exact action IDs without opening a window or reading the desktop. |
+| `{"op":"act","action":"schedule.today"}` | Review the calendar source and share today's times and event titles with Pi. A browser-only result explicitly says no events were read. |
+| `{"op":"act","action":"open.safari"}` | Check that the requested app reached the foreground. Other action IDs cover native navigation and fixed destinations. |
+| `{"op":"inspect","query":"sidebar","limit":5}` | Review sharing the foreground app name, matching control labels and window-relative bounds in points. Query and limit are optional. The default is 24 controls, maximum 40. |
+| `{"op":"press","ref":"…"}` | Request one eligible native toolbar button by its exact returned reference. Review the highlighted target before Run. |
+
+Only rows with a `ref` can be pressed. References expire after 60 seconds
+and the next inspection or action invalidates the whole set. The helper
+checks the original window and native button again after review. Receipts
+distinguish a verified foreground app, a visible control change and an
+unverified launch request. A failed verification may follow an action
+that already ran. Do not retry it automatically.
+
+Approved results enter the Pi conversation and can reach its model
+provider and session logs. Treat labels and event titles as untrusted
+data. The tool has no approval operation, free-form typing, arbitrary
+URLs, shell commands or coordinate clicks. Other Pi tools retain their
+own permissions. Cancelling Pi cannot undo an action already sent.
+
+The installer copies the extension to
+`$PI_CODING_AGENT_DIR/extensions/hyprdrv/index.ts` (default agent directory
+`~/.pi/agent`) and a separately signed helper to
+`~/.local/lib/hyprdrv/hyprdrv.app`. Run the same recipe to update both.
+To try it for one session without installing, use the following before
+installing the global extension.
+
+```sh
+just build
+HYPRDRV_BIN="$PWD/target/debug/hyprdrv" pi -e "$PWD/pi/index.ts"
+```
+
+### Decision models in Pi
+
+For a known action, let Pi call `hyprdrv` directly. For ambiguous routing,
+start Pi with `pi --tools +codemode`. Pi owns the classifier connection,
+usage and credentials. This extension never imports your hyprdrv key
+into Pi. With the optional Pi EAVS provider, use `/eavs-refresh`, then list
+the scoped classifier IDs in Code Mode.
+
+```js
+return (await models.getAvailableOfType("classifier", "eavs")).map(m => m.id)
+```
+
+An empty list means no classifier was discovered for this Pi session.
+Check the gateway's classifier catalog and the scope of Pi's key.
+For a configured classifier, replace `provider/model` below with its exact
+ID. This example asks for a suggestion without opening an app.
+
+```js
+const { actions } = JSON.parse(await tools.hyprdrv({ op: "catalog" }))
+const model = await models.getModelOfType("classifier", "eavs", "provider/model")
+if (!model) return "No classifier"
+const ids = ["open.calendar", "schedule.today"]
+const candidates = actions.filter(a => ids.includes(a.id))
+const criteria = Object.fromEntries(candidates.map(a => [a.id, a.label]))
+criteria.abstain = "Neither matches or the request is unclear"
+const result = await models.classify(model, {
+  state: { request: "What is on my schedule today?" },
+  questions: { action: { type: "choice", instructions: "Choose the best match.", criteria } }
+})
+const id = result.answers?.action?.choice
+return result.stopReason === "stop" && ids.includes(id) ? id : "abstain"
+```
+
+Use the smallest relevant state. A classifier can receive the data in
+`state` through a different provider from the chat model. Keep private
+observations out of it unless explicitly authorized. Run desktop requests
+one at a time. Every effect still requires a separate **Run** click.
+
+### Other local clients
+
+Launch `hyprdrv agent` and keep stdin open.
+Send the same tool arguments as one UTF-8 JSON object per line, adding a
+strictly increasing positive integer `id`. Wait for the matching
+`{"id":1,"ok":true,"result":{…}}` or `{"id":1,"ok":false,"error":"…"}`
+before sending the next request. Malformed input, duplicate IDs and
+lines over 4 KiB close the session. Closing the pipe cancels pending review.
 
 ## Decisions and planning
 
@@ -173,6 +268,13 @@ Unit tests exercise input, routing, cancellation and authorization without
 accessing your desktop, microphone or accounts. The last two checks verify
 eaRS negotiation and shortcut registration. They do not prove live
 microphone capture, calendar access or desktop control.
+
+`just test-pi` runs offline with Node and the installed Pi SDK (tested with
+Pi 1.10). It exercises a scripted model turn, Code Mode with a synthetic
+classifier, native discovery, rejected requests and transport failures
+without opening the desktop. Set
+`PI_SDK_DIR` to the Pi coding agent package directory if the `pi` executable
+on PATH is a wrapper.
 
 To render the command bar and settings offscreen with synthetic data, run
 the following from the repository root on a Mac with Metal.

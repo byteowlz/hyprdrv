@@ -33,6 +33,11 @@ pub(crate) enum Source {
     Google,
 }
 
+pub(crate) struct Agenda {
+    pub text: String,
+    pub read: bool,
+}
+
 pub(crate) fn sources() -> Vec<Source> {
     let active = NSWorkspace::sharedWorkspace()
         .frontmostApplication()
@@ -77,7 +82,7 @@ impl Source {
         }
     }
 
-    pub(crate) fn check(self, cancel: &dyn Fn() -> bool) -> Result<String, &'static str> {
+    pub(crate) fn check(self, cancel: &dyn Fn() -> bool) -> Result<Agenda, &'static str> {
         if cancel() {
             return Err(CANCELLED);
         }
@@ -92,7 +97,10 @@ impl Source {
                     return Err(CANCELLED);
                 }
                 if !google::available() {
-                    return Ok("Opened Google Calendar in the browser. No events were read because gog is unavailable.".into());
+                    return Ok(Agenda {
+                        text: "Opened Google Calendar in the browser. No events were read because gog is unavailable.".into(),
+                        read: false,
+                    });
                 }
                 google::today(cancel)?
             }
@@ -103,7 +111,10 @@ impl Source {
         if Local::now().date_naive() != day {
             return Err("The day changed. Check today's schedule again.");
         }
-        render(self, events, day)
+        Ok(Agenda {
+            text: render(self, events, day)?,
+            read: true,
+        })
     }
 }
 

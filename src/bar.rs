@@ -69,13 +69,26 @@ fn pill() -> El {
     chrome::sheet().radius(22.).size(SIZE.0, SIZE.1)
 }
 
-pub(super) fn resume() -> El {
+pub(super) fn resume(agent_mode: bool) -> El {
+    let (label, help, title) = if agent_mode {
+        (
+            "Review Pi request",
+            "Esc cancels the request",
+            "Click to review Pi request",
+        )
+    } else {
+        (
+            "Resume hyprdrv",
+            "Control + Option + Space stops the session",
+            "Click to resume hyprdrv",
+        )
+    };
     pill()
         .key("resume")
         .center()
-        .label("Resume hyprdrv")
-        .help("Control + Option + Space stops the session")
-        .child(text("Click to resume hyprdrv").font(BODY).color(MUTED))
+        .label(label)
+        .help(help)
+        .child(text(title).font(BODY).color(MUTED))
         .on_press::<Panel>(|_| {})
 }
 

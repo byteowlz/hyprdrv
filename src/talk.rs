@@ -11,6 +11,7 @@ use rune::{
     WindowSpec, el, oklch,
 };
 
+use crate::driver::agent;
 use crate::driver::{self, Review, Task};
 use crate::model::{Rect, Services};
 use crate::voice::{LIMIT, Recording, Update};
@@ -55,6 +56,8 @@ struct Panel {
     task: Option<Task>,
     progress: String,
     review: Option<Review>,
+    agent_mode: bool,
+    agent_reply: Option<agent::Approval>,
     alternate: bool,
     executing: bool,
     answer: String,
@@ -91,10 +94,17 @@ impl Panel {
 
     fn clear(&mut self) {
         self.highlight(None);
+        if self.agent_mode {
+            self.visible.store(false, Ordering::Release);
+            if let Some(panel) = &self.overlay {
+                panel.hide();
+            }
+        }
         let mut draft = TextEdit::new("");
         draft.focused = true;
         *self = Self {
             draft,
+            agent_mode: self.agent_mode,
             requested_height: self.requested_height.clone(),
             overlay: self.overlay.clone(),
             focused: self.focused,
@@ -138,11 +148,18 @@ impl Panel {
     }
 
     fn confirm(&mut self, id: u64, alternate: bool, tx: &mut Tx) {
-        if self.accepts_input()
-            && self.review.as_ref().is_some_and(|r| r.id == id)
-            && self.alternate == alternate
-            && let Some(task) = &self.task
+        if !self.accepts_input()
+            || self.review.as_ref().is_none_or(|r| r.id != id)
+            || self.alternate != alternate
         {
+            return;
+        }
+        if self.agent_mode {
+            if let Some(reply) = self.agent_reply.take() {
+                self.clear();
+                let _ = reply.send((id, alternate));
+            }
+        } else if let Some(task) = &self.task {
             self.review = None;
             self.highlight(None);
             self.executing = true;
@@ -310,7 +327,7 @@ impl Panel {
             return self.settings_key(event, tx);
         }
         match &event.key {
-            Key::Command(',') if !tx.key_repeat() => self.configure(tx),
+            Key::Command(',') if !self.agent_mode && !tx.key_repeat() => self.configure(tx),
             Key::Command('q') => {
                 self.clear();
                 tx.quit();
@@ -329,7 +346,7 @@ impl Panel {
             Key::Tab if self.review.as_ref().is_some_and(|r| r.alternate.is_some()) => {
                 self.alternate = !self.alternate
             }
-            _ if self.recording.is_some() || self.task.is_some() => return true,
+            _ if self.agent_mode || self.recording.is_some() || self.task.is_some() => return true,
             Key::Text(s)
                 if self.draft.text.is_empty() && s == " " && event.mods == Default::default() =>
             {
@@ -369,6 +386,9 @@ impl Panel {
     }
 
     fn focus(&mut self, focused: bool, tx: &mut Tx) {
+        // AppKit may send an initial false before the nonactivating
+        // panel becomes key. Only an actual loss cancels a Pi review.
+        let was_focused = self.focused;
         self.focused = focused;
         if focused && !self.settings.open {
             self.draft.focused = true;
@@ -379,7 +399,7 @@ impl Panel {
         if focused && self.accepts_input() {
             self.highlight(self.review.as_ref().and_then(|r| r.point));
         }
-        if !focused && !self.executing && !self.settings.open {
+        if !focused && (!self.agent_mode || was_focused) && !self.executing && !self.settings.open {
             tx.instant();
             self.clear();
         }
@@ -397,7 +417,10 @@ fn view(s: &Panel, _: &mut Cx<Panel>) -> El {
     }
     if !s.accepts_input() {
         // App activation can take keys away. A click to refocus is never a Run.
-        return bar::resume();
+        return bar::resume(s.agent_mode);
+    }
+    if s.agent_mode && s.review.is_none() {
+        return el();
     }
     if s.settings.open {
         return settings::view(&s.settings);
@@ -409,6 +432,22 @@ pub fn run(services: Services) -> Result<(), String> {
     let chord = "ctrl+alt+space"
         .parse::<rune::Shortcut>()
         .map_err(|e| e.to_string())?;
+    launch(services, Mode::Talk(chord))
+}
+
+pub(crate) fn run_agent(services: Services) -> Result<(), String> {
+    match agent::first()? {
+        Some(request) => launch(services, Mode::Agent(request)),
+        None => Ok(()),
+    }
+}
+
+enum Mode {
+    Talk(rune::Shortcut),
+    Agent(agent::Request),
+}
+
+fn launch(services: Services, mode: Mode) -> Result<(), String> {
     rune::tooling::try_run_windows_with_args(
         RunOptions { accessory: true },
         Vec::new(),
@@ -429,7 +468,7 @@ pub fn run(services: Services) -> Result<(), String> {
                 }),
                 (),
             );
-            let visible = Arc::new(AtomicBool::new(true));
+            let visible = Arc::new(AtomicBool::new(matches!(mode, Mode::Talk(_))));
             let mut spec = OverlaySpec::new("hyprdrv", SIZE, view);
             spec.margin = 50.;
             let panel = host.overlay(
@@ -448,6 +487,7 @@ pub fn run(services: Services) -> Result<(), String> {
                 .poll(Panel::poll),
                 Panel {
                     services,
+                    agent_mode: matches!(mode, Mode::Agent(_)),
                     marker: Some(marker),
                     visible: visible.clone(),
                     ..Panel::default()
@@ -456,6 +496,40 @@ pub fn run(services: Services) -> Result<(), String> {
             let own = panel.clone();
             panel.update(move |p, _| p.overlay = Some(own));
             let handle = host.handle();
+            // Pi only gets a hidden review surface. It never owns a shortcut,
+            // voice session, command field or authority to click Run.
+            let chord = match mode {
+                Mode::Talk(chord) => chord,
+                Mode::Agent(first) => {
+                    let present: agent::Presenter = Arc::new(move |item| {
+                        if let Some((mut review, reply)) = item {
+                            review.label.insert_str(0, "Pi · ");
+                            if let Some(other) = review.alternate.as_mut() {
+                                other.insert_str(0, "Pi · ");
+                            }
+                            panel.update(move |p, tx| {
+                                p.visible.store(true, Ordering::Release);
+                                p.alternate = false;
+                                p.highlight(review.point);
+                                p.review = Some(review);
+                                p.agent_reply = Some(reply);
+                                tx.instant();
+                            });
+                            panel.show();
+                            panel.request_keys();
+                        } else {
+                            panel.update(|p, _| {
+                                if p.agent_reply.is_some() {
+                                    p.clear();
+                                }
+                            });
+                        }
+                    });
+                    host.handle()
+                        .update(move |_, _| agent::start(first, services, present, handle));
+                    return vec![WindowSpec::from_app("hyprdrv", host)];
+                }
+            };
             host.handle().update(move |_, _| {
                 panel.show();
                 panel.request_keys();
@@ -541,6 +615,81 @@ mod tests {
         rt.key(event(Key::Escape));
         rt.frame(0.016);
         assert!(rt.state.task.is_none());
+    }
+
+    #[test]
+    fn pi_review_survives_initial_non_key_event_but_cancels_on_blur() {
+        let (send, receive) = std::sync::mpsc::channel();
+        let mut panel = Panel {
+            focused: false,
+            agent_mode: true,
+            agent_reply: Some(send),
+            review: Some(Review {
+                id: 97,
+                label: "Pi · Example".into(),
+                alternate: None,
+                point: None,
+            }),
+            ..ready()
+        };
+        let mut tx = Tx::default();
+        panel.focus(false, &mut tx);
+        panel.confirm(97, false, &mut tx);
+        assert!(panel.review.is_some());
+        assert_eq!(receive.try_recv(), Err(TryRecvError::Empty));
+        panel.focus(true, &mut tx);
+        panel.focus(false, &mut tx);
+        assert_eq!(receive.try_recv(), Err(TryRecvError::Disconnected));
+        assert!(panel.review.is_none());
+    }
+
+    #[test]
+    fn pi_review_consumes_only_a_current_pointer_click_and_never_takes_commands() {
+        for cancel in [true, false] {
+            let (send, receive) = std::sync::mpsc::channel();
+            let mut rt = runtime(Panel {
+                agent_mode: true,
+                agent_reply: Some(send),
+                review: Some(Review {
+                    id: 92,
+                    label: "Pi · Example".into(),
+                    alternate: Some("Pi · Other".into()),
+                    point: None,
+                }),
+                ..ready()
+            });
+            for key in [
+                Key::Text(" ".into()),
+                Key::Command(','),
+                Key::Text("abc".into()),
+                Key::Enter,
+                Key::Tab,
+            ] {
+                rt.key(event(key));
+                rt.frame(0.016);
+            }
+            assert!(rt.state.draft.text.is_empty());
+            assert!(rt.state.recording.is_none());
+            assert!(!rt.state.settings.open);
+            assert!(rt.state.alternate);
+            rt.state.confirm(91, true, &mut Tx::default());
+            rt.state.confirm(92, false, &mut Tx::default());
+            assert_eq!(receive.try_recv(), Err(TryRecvError::Empty));
+            if cancel {
+                rt.key(event(Key::Escape));
+            } else {
+                let h = rt.state.size().1;
+                rt.pointer_down(260., h / 2.);
+                rt.pointer_up(260., h / 2.);
+            }
+            rt.frame(0.016);
+            assert!(!rt.state.accepts_input());
+            assert!(rt.state.review.is_none());
+            if !cancel {
+                assert_eq!(receive.try_recv(), Ok((92, true)));
+            }
+            assert_eq!(receive.try_recv(), Err(TryRecvError::Disconnected));
+        }
     }
 
     #[test]

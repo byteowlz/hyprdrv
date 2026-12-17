@@ -218,11 +218,14 @@ impl Target {
         Ok(())
     }
 
-    pub(crate) fn press_button(&self) -> Result<(), &'static str> {
+    pub(crate) fn press_button(&self, until: Option<Instant>) -> Result<(), &'static str> {
         let Some(Prepared::Button(control, original)) = self.prepared.take() else {
             return Err(CHANGED);
         };
         self.recheck_button(&control, &original)?;
+        if until.is_some_and(|end| Instant::now() >= end) {
+            return Err("Control expired. Inspect the window again.");
+        }
         original
             .perform_action(&CFString::from_static_string(kAXPressAction))
             .map_err(|_| "The app did not acknowledge the button press.")

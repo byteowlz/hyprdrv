@@ -42,6 +42,7 @@ use model::Services;
 const HELP: &str = "hyprdrv   Ask a desktop assistant
 
   hyprdrv [talk]                    Show the command overlay (Ctrl+Option+Space)
+  hyprdrv agent                     Serve a Pi session over stdin/stdout with native review
   hyprdrv check-models              Test configured inference routes without taking action
   hyprdrv talk --check              Check eaRS without opening the microphone
   hyprdrv guide                     Run the macOS guide (Ctrl+Option+Space)
@@ -66,6 +67,8 @@ pub fn run(services: Services) -> Result<(), String> {
             println!("hyprdrv {}", env!("CARGO_PKG_VERSION"));
             Ok(())
         }
+        #[cfg(target_os = "macos")]
+        Some("agent") if args.next().is_none() => talk::run_agent(services),
         #[cfg(target_os = "macos")]
         Some("check-models") if args.next().is_none() => gateway::check(),
         #[cfg(target_os = "macos")]

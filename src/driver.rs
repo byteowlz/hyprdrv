@@ -18,6 +18,9 @@ use crate::schedule::Source;
 use crate::timing::Timing;
 use crate::{commands, decide, retrieval, schedule};
 
+#[path = "agent.rs"]
+pub(crate) mod agent;
+
 type Result<T> = std::result::Result<T, &'static str>;
 const CANCEL: &str = "Stopped.";
 const EXPIRED: &str = "The action expired. Ask again.";
@@ -44,11 +47,18 @@ pub struct Task {
     approvals: Sender<(u64, bool)>,
 }
 
+enum Output {
+    Talk {
+        wake: Option<rune::Waker>,
+        events: Sender<Update>,
+        approvals: Receiver<(u64, bool)>,
+    },
+    Pi(agent::Presenter),
+}
+
 struct Worker {
-    wake: Option<rune::Waker>,
     cancelled: Arc<AtomicBool>,
-    events: Sender<Update>,
-    approvals: Receiver<(u64, bool)>,
+    output: Output,
 }
 
 impl Drop for Task {
@@ -58,7 +68,7 @@ impl Drop for Task {
 }
 
 impl Task {
-    fn pair() -> (Self, Worker) {
+    fn pair(wake: Option<rune::Waker>) -> (Self, Worker) {
         let cancelled = Arc::new(AtomicBool::new(false));
         let (events, rx) = mpsc::channel();
         let (approvals, arx) = mpsc::channel();
@@ -69,10 +79,12 @@ impl Task {
                 approvals,
             },
             Worker {
-                wake: None,
                 cancelled,
-                events,
-                approvals: arx,
+                output: Output::Talk {
+                    wake,
+                    events,
+                    approvals: arx,
+                },
             },
         )
     }
@@ -80,13 +92,15 @@ impl Task {
     #[cfg(test)]
     pub(crate) fn synthetic() -> (Self, Receiver<(u64, bool)>) {
         // Capture approval events without starting a worker or touching an app.
-        let (task, worker) = Self::pair();
-        (task, worker.approvals)
+        let (task, worker) = Self::pair(None);
+        let Output::Talk { approvals, .. } = worker.output else {
+            unreachable!()
+        };
+        (task, approvals)
     }
 
     pub fn start(goal: String, services: Services, wake: Option<rune::Waker>) -> Result<Self> {
-        let (task, mut worker) = Self::pair();
-        worker.wake = wake;
+        let (task, worker) = Self::pair(wake);
         thread::Builder::new()
             .name("hyprdrv goal".into())
             .spawn(move || {
@@ -136,9 +150,11 @@ fn labels(target: &Target, controls: &[Control], goal: &str) -> (String, Vec<usi
 
 impl Worker {
     fn send(&self, update: Update) -> Result<()> {
-        self.events.send(update).map_err(|_| CANCEL)?;
-        if let Some(wake) = &self.wake {
-            wake();
+        if let Output::Talk { events, wake, .. } = &self.output {
+            events.send(update).map_err(|_| CANCEL)?;
+            if let Some(wake) = wake {
+                wake();
+            }
         }
         Ok(())
     }
@@ -167,14 +183,30 @@ impl Worker {
         let dual = alternate.is_some();
         let mut review_time = Timing::new();
         let start = Instant::now();
-        self.send(Update::Review(Review {
+        let review = Review {
             id,
             label,
             alternate,
             point,
-        }))?;
+        };
         let limit = Duration::from_secs(30);
-        let (approved, other) = self.approvals.recv_timeout(limit).map_err(|_| EXPIRED)?;
+        let response = match &self.output {
+            Output::Talk { approvals, .. } => {
+                self.send(Update::Review(review))?;
+                approvals.recv_timeout(limit)
+            }
+            Output::Pi(present) => {
+                let (send, receive) = mpsc::channel();
+                present(Some((review, send)));
+                let response = receive.recv_timeout(limit);
+                present(None);
+                response
+            }
+        };
+        let (approved, other) = response.map_err(|e| match e {
+            mpsc::RecvTimeoutError::Disconnected => CANCEL,
+            mpsc::RecvTimeoutError::Timeout => EXPIRED,
+        })?;
         self.alive()?;
         if approved != id || start.elapsed() >= limit || (other && !dual) {
             return Err(EXPIRED);
@@ -300,15 +332,7 @@ impl Worker {
                     let c = controls
                         .get(index)
                         .ok_or("The control was not on screen.")?;
-                    target.prepare_button(c)?;
-                    self.review(
-                        format!("Press “{}” in {}", c.name, target.app_name()),
-                        None,
-                        Some(c.frame),
-                    )?;
-                    self.alive()?;
-                    target.press_button()?;
-                    self.verify_change(&target, &controls)?
+                    self.press(&target, &controls, c, None)?
                 }
                 Step::Act(a) => {
                     if last_action == Some(a) {
@@ -316,7 +340,7 @@ impl Worker {
                     }
                     last_action = Some(a);
                     if a.is_schedule() {
-                        return self.agenda();
+                        return Ok(self.agenda()?.text);
                     }
                     if let Some(movement) = a.movement() {
                         let target = if let Some((window, _, _)) = screen.take() {
@@ -324,32 +348,10 @@ impl Worker {
                         } else {
                             Target::pin(services.check_focus)?.with_cancel(self.cancelled.clone())
                         };
-                        target.available(movement)?;
-                        let before = target.snapshot()?;
-                        self.review(format!("{} in {}", a.label, target.app_name()), None, None)?;
-                        self.alive()?;
-                        target.perform(movement)?;
-                        self.verify_change(&target, &before)?
+                        self.navigate(&target, movement, a.label)?
                     } else {
                         screen = None;
-                        self.review(a.label.into(), None, None)?;
-                        self.alive()?;
-                        a.run()?;
-                        if let Some(bundle) = a.bundle() {
-                            let until = Instant::now() + Duration::from_secs(3);
-                            while foreground().as_deref() != Some(bundle) {
-                                self.alive()?;
-                                if Instant::now() >= until {
-                                    return Err(
-                                        "Launch requested. Couldn’t verify the active app.",
-                                    );
-                                }
-                                thread::sleep(Duration::from_millis(75));
-                            }
-                            format!("{} · Verified in front.", a.label)
-                        } else {
-                            format!("{} · Sent to macOS. Contents unverified.", a.label)
-                        }
+                        self.open(a)?
                     }
                 }
             };
@@ -363,6 +365,57 @@ impl Worker {
         Err("Stopped after six steps. Review the current window.")
     }
 
+    fn press(
+        &self,
+        target: &Target,
+        controls: &[Control],
+        c: &Control,
+        until: Option<Instant>,
+    ) -> Result<String> {
+        target.prepare_button(c)?;
+        self.review(
+            format!("Press “{}” in {}", c.name, target.app_name()),
+            None,
+            Some(c.frame),
+        )?;
+        self.alive()?;
+        target.press_button(until)?;
+        self.verify_change(target, controls)
+    }
+
+    fn navigate(
+        &self,
+        target: &Target,
+        movement: crate::navigation::Move,
+        label: &str,
+    ) -> Result<String> {
+        target.available(movement)?;
+        let before = target.snapshot()?;
+        self.review(format!("{label} in {}", target.app_name()), None, None)?;
+        self.alive()?;
+        target.perform(movement)?;
+        self.verify_change(target, &before)
+    }
+
+    fn open(&self, a: commands::Action) -> Result<String> {
+        self.review(a.label.into(), None, None)?;
+        self.alive()?;
+        a.run()?;
+        if let Some(bundle) = a.bundle() {
+            let until = Instant::now() + Duration::from_secs(3);
+            while foreground().as_deref() != Some(bundle) {
+                self.alive()?;
+                if Instant::now() >= until {
+                    return Err("Launch requested. Couldn’t verify the active app.");
+                }
+                thread::sleep(Duration::from_millis(75));
+            }
+            Ok(format!("{} · Verified in front.", a.label))
+        } else {
+            Ok(format!("{} · Sent to macOS. Contents unverified.", a.label))
+        }
+    }
+
     fn verify_change(&self, target: &Target, before: &[Control]) -> Result<String> {
         let start = Instant::now();
         for ms in [20, 75, 200, 525] {
@@ -372,22 +425,26 @@ impl Worker {
                 continue;
             }
             thread::sleep(wait);
-            if target.snapshot()? != before {
+            if target
+                .snapshot()
+                .map_err(|_| "Action sent. Could not verify the original window.")?
+                != before
+            {
                 return Ok("The app accepted the action and its visible controls changed.".into());
             }
         }
         Err("Action sent. No visible change confirmed, so I stopped.")
     }
 
-    fn agenda(&self) -> Result<String> {
+    fn agenda(&self) -> Result<schedule::Agenda> {
         let sources = schedule::sources();
         let first = *sources.first().ok_or("No calendar available.")?;
         let other = sources.get(1).copied();
-        let alternate = self.review(
-            first.label().to_string(),
-            other.map(|s| s.label().to_owned()),
-            None,
-        )?;
+        let describe = |source: Source| match self.output {
+            Output::Pi(_) => format!("Share today’s events with Pi. {}", source.label()),
+            Output::Talk { .. } => source.label().to_owned(),
+        };
+        let alternate = self.review(describe(first), other.map(describe), None)?;
         let source: Source = if alternate {
             other.ok_or(EXPIRED)?
         } else {
@@ -404,7 +461,7 @@ mod tests {
     #[test]
     fn only_a_current_review_can_authorize_the_named_choice() {
         for correct in [true, false] {
-            let (task, worker) = Task::pair();
+            let (task, worker) = Task::pair(None);
             let join = thread::spawn(move || {
                 worker.review("action".into(), Some("alternative".into()), None)
             });
@@ -419,7 +476,7 @@ mod tests {
 
     #[test]
     fn cancellation_closes_the_outstanding_review() {
-        let (task, worker) = Task::pair();
+        let (task, worker) = Task::pair(None);
         let join = thread::spawn(move || worker.review("action".into(), None, None));
         let _ = task.events.recv().unwrap();
         drop(task);

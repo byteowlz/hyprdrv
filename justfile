@@ -4,6 +4,13 @@ default:
 build:
     cargo build --locked
 
+# Install a dedicated copy. The Finder app can keep running.
+install-pi: build
+    bash pi/install.sh "${CARGO_TARGET_DIR:-target}/debug/hyprdrv"
+
+test-pi: build
+    HYPRDRV_TEST_BIN="$(cd "${CARGO_TARGET_DIR:-target}/debug" && pwd)/hyprdrv" node pi/test.mjs
+
 # Local, ad-hoc signed macOS application for Finder.
 app: build
     mkdir -p target/hyprdrv.app/Contents/MacOS
