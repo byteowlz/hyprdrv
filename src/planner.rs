@@ -27,6 +27,7 @@ For a user-specified path in a known window, start with ONE navigate step contai
 {"step":"launch","app":"TextEdit"} open an installed Mac application by name.
 {"step":"act","id":"EXACT_ID"} use a catalog shortcut. schedule.today ends the task. Use it only for a simple request for today's schedule. If the calendar is already open with no events read, observe it instead.
 After launch or act, check the new window list and observe before input. Use only the latest observed window for input. Each input or wait automatically returns refreshed text, expiring all previous indices and images.
+If the intended editor is already focused, use keyboard input directly. Clicking the same editor again can move the insertion point or have no observable effect. To replace the entire document, select all first and wait for confirmation before typing.
 {"step":"input","action":{"kind":"click","index":5}} use the exact index of a current element. Only indexed elements are clickable.
 {"step":"input","action":{"kind":"type","text":"search terms"}} enter one line (up to 1024 bytes) in a focused editable field. Check focus first.
 {"step":"input","action":{"kind":"key","key":"f","modifiers":["cmd"]}} use a navigation shortcut such as cmd+f/l/t/n/a, cmd+shift+f, shift+tab or a plain key with [] (tab, return, escape, space, up, down, left, right, pageup, pagedown, backspace).

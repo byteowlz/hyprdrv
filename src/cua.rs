@@ -96,6 +96,31 @@ struct Focus {
     selection: Option<CFType>,
 }
 
+// TextEdit exposes a writable AXTextArea without AXEnabled. Only that
+// missing attribute can use native write capabilities as evidence. An
+// explicit disabled state or a failed AX call must never be overridden.
+fn receives_text(
+    role: &str,
+    enabled: impl FnOnce() -> std::result::Result<bool, accessibility::Error>,
+    writable: impl FnOnce() -> bool,
+) -> bool {
+    if !matches!(
+        role,
+        "AXTextField" | "AXTextArea" | "AXComboBox" | "AXSearchField"
+    ) {
+        return false;
+    }
+    match enabled() {
+        Ok(value) => value,
+        Err(accessibility::Error::Ax(accessibility_sys::kAXErrorAttributeUnsupported))
+            if role == "AXTextArea" =>
+        {
+            writable()
+        }
+        Err(_) => false,
+    }
+}
+
 #[allow(unsafe_code)]
 fn focus(window: &Window) -> Result<Option<Focus>> {
     let id = window.id.try_into().map_err(|_| STALE)?;
@@ -125,10 +150,18 @@ fn focus(window: &Window) -> Result<Option<Focus>> {
         .or_else(|_| handle.description())
         .map(|s| s.to_string())
         .unwrap_or_default();
-    let editable = matches!(
-        role.as_str(),
-        "AXTextField" | "AXTextArea" | "AXComboBox" | "AXSearchField"
-    ) && handle.enabled().is_ok_and(bool::from);
+    let editable = receives_text(
+        &role,
+        || handle.enabled().map(bool::from),
+        || {
+            handle.is_settable(&AXAttribute::value()).unwrap_or(false)
+                && handle
+                    .is_settable(&AXAttribute::new(&CFString::from_static_string(
+                        "AXSelectedText",
+                    )))
+                    .unwrap_or(false)
+        },
+    );
     let (value, selection) = if editable {
         (
             handle.value().ok(),
@@ -716,6 +749,31 @@ fn decode(data: &str) -> Result<(WindowStateOutput, Option<u64>)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_writable_text_area_can_substitute_an_unsupported_enabled_attribute() {
+        use accessibility::Error::Ax;
+        use accessibility_sys::{
+            kAXErrorAttributeUnsupported, kAXErrorCannotComplete, kAXErrorNoValue,
+        };
+        let absent = || Err(Ax(kAXErrorAttributeUnsupported));
+        let unexpected = || panic!("unexpected writable check");
+        assert!(receives_text("AXTextArea", absent, || true));
+        assert!(!receives_text("AXTextArea", absent, || false));
+        assert!(!receives_text("AXTextArea", || Ok(false), unexpected));
+        assert!(receives_text("AXTextField", || Ok(true), unexpected));
+        for code in [kAXErrorCannotComplete, kAXErrorNoValue] {
+            assert!(!receives_text("AXTextArea", || Err(Ax(code)), unexpected));
+        }
+        for role in [
+            "AXTextField",
+            "AXButton",
+            "AXSecureTextField",
+            "AXStaticText",
+        ] {
+            assert!(!receives_text(role, absent, unexpected));
+        }
+    }
 
     fn frame() -> Frame {
         Frame::synthetic(
