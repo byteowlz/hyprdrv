@@ -24,7 +24,7 @@ pub(crate) mod agent;
 #[path = "bench_start.rs"]
 pub(crate) mod bench_start;
 #[path = "jobs.rs"]
-mod jobs;
+pub(crate) mod jobs;
 
 type Result<T> = std::result::Result<T, &'static str>;
 const CANCEL: &str = "Stopped.";
@@ -190,6 +190,16 @@ impl goal::Host for Desktop<'_> {
         turn.finish(|planner| self.desktop.await_reply(current, planner, || self.alive()))
     }
 
+    fn receive(
+        &self,
+        current: &mut Frame,
+        feed: &goal::Feed,
+    ) -> Result<crate::planner::sequence::Record> {
+        self.desktop
+            .await_reply(Some(current), &feed.records, || self.alive())?
+            .ok_or(crate::cua::STALE)?
+    }
+
     fn choose_control(
         &self,
         current: &mut Frame,
@@ -229,8 +239,13 @@ impl goal::Host for Desktop<'_> {
     fn observe(&self, window: &Window, vision: bool) -> Result<Frame> {
         self.desktop.observe(window, vision)
     }
-    fn input(&self, frame: &Frame, action: &goal::Action) -> Result<()> {
-        self.desktop.act(frame, action)
+    fn input(
+        &self,
+        frame: &Frame,
+        action: &goal::Action,
+        preflight: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        self.desktop.act(frame, action, preflight)
     }
     fn launch(&self, name: &str) -> Result<String> {
         // The parser accepts an application name only. Never invoke a shell,

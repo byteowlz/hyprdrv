@@ -7,8 +7,8 @@ use std::sync::mpsc::{self, Receiver};
 use std::thread;
 
 use crate::gateway::Gateway;
-use crate::goal::{Plan, feedback};
-use crate::planner::Step;
+use crate::goal::{Feed, Plan, feedback};
+use crate::planner::sequence::Record;
 
 use super::Result;
 
@@ -41,6 +41,14 @@ impl Pool {
         cancelled: &Arc<AtomicBool>,
         run: impl FnOnce() -> T + Send + 'static,
     ) -> Result<Receiver<T>> {
+        self.produce(cancelled, move |_| run())
+    }
+
+    fn produce<T: Send + 'static>(
+        &'static self,
+        cancelled: &Arc<AtomicBool>,
+        run: impl FnOnce(&mpsc::Sender<T>) -> T + Send + 'static,
+    ) -> Result<Receiver<T>> {
         if cancelled.load(Ordering::Acquire) {
             return Err(super::CANCEL);
         }
@@ -58,7 +66,7 @@ impl Pool {
                 if cancelled.load(Ordering::Acquire) {
                     return;
                 }
-                let result = run();
+                let result = run(&tx);
                 drop(slot);
                 if !cancelled.load(Ordering::Acquire) {
                     let _ = tx.send(result);
@@ -71,13 +79,13 @@ impl Pool {
 
 /// Independent requests share no UI state. Monitor the planner on the
 /// desktop thread and take only feedback available for that same turn.
-pub(super) struct Turn {
-    planner: Receiver<Result<Step>>,
+pub(crate) struct Turn {
+    planner: Feed,
     feedback: Option<Receiver<Option<feedback::Hint>>>,
 }
 
 impl Turn {
-    pub(super) fn start(
+    pub(crate) fn start(
         gateway: &Gateway,
         cancel: &Arc<AtomicBool>,
         goal: &str,
@@ -88,7 +96,26 @@ impl Turn {
         let api = gateway.clone();
         let goal = goal.to_owned();
         let items = observations.to_vec();
-        let planner = PLANS.spawn(cancel, move || api.plan(&goal, &items, image.as_deref()))?;
+        let failed = Arc::new(AtomicBool::new(false));
+        let invalid = failed.clone();
+        let stopped = cancel.clone();
+        let records = PLANS.produce(cancel, move |tx| {
+            let result = api.plan(&goal, &items, image.as_deref(), |command| {
+                if stopped.load(Ordering::Acquire) {
+                    return Err(super::CANCEL);
+                }
+                tx.send(Ok(Record::Sequence {
+                    command,
+                    more: true,
+                }))
+                .map_err(|_| super::CANCEL)
+            });
+            if result.is_err() {
+                invalid.store(true, Ordering::Release);
+            }
+            result
+        })?;
+        let planner = Feed { records, failed };
         let feedback = outcome
             .filter(|_| gateway.control_model().is_some())
             .and_then(|e| {
@@ -98,21 +125,22 @@ impl Turn {
         Ok(Self { planner, feedback })
     }
 
-    pub(super) fn finish(
+    pub(crate) fn finish(
         self,
-        watch: impl FnOnce(&Receiver<Result<Step>>) -> Result<Option<Result<Step>>>,
+        watch: impl FnOnce(&Receiver<Result<Record>>) -> Result<Option<Result<Record>>>,
     ) -> Result<Plan> {
-        let Some(step) = watch(&self.planner)? else {
+        let Some(record) = watch(&self.planner.records)? else {
             return Ok(Plan::Changed);
         };
         let hint = self.feedback.and_then(|rx| rx.try_recv().ok()).flatten();
-        Ok(Plan::Ready(step?, hint))
+        self.planner.accept(record?, hint)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::planner::Step;
     use std::time::Duration;
 
     #[test]
@@ -121,10 +149,13 @@ mod tests {
             let (send, planner) = mpsc::channel();
             let (vote, feedback) = mpsc::channel();
             let turn = Turn {
-                planner,
+                planner: Feed {
+                    records: planner,
+                    failed: Arc::default(),
+                },
                 feedback: Some(feedback),
             };
-            send.send(Ok(Step::Wait)).unwrap();
+            send.send(Ok(Record::Single(Step::Wait))).unwrap();
             let plan = turn
                 .finish(|rx| {
                     let reply = rx.try_recv().unwrap();

@@ -82,6 +82,50 @@ pub(super) fn opening(goal: &str) -> Option<Step> {
     explicit_path(&lower)
 }
 
+pub(crate) fn qualified(lower: &str) -> bool {
+    words(lower).any(|s| {
+        matches!(
+            s,
+            "not"
+                | "never"
+                | "cancel"
+                | "stop"
+                | "ignore"
+                | "unless"
+                | "if"
+                | "instead"
+                | "except"
+                | "without"
+                | "dont"
+                | "don"
+                | "before"
+                | "after"
+                | "nicht"
+                | "niemals"
+                | "kein"
+                | "keine"
+                | "ohne"
+                | "wenn"
+        )
+    })
+}
+
+pub(crate) fn find_request(goal: &str) -> bool {
+    let lower = goal.to_lowercase();
+    words(&lower).any(|w| matches!(w, "find" | "search" | "suche" | "such" | "suchen" | "finde"))
+        || lower.contains("cmd+f")
+        || lower.contains("⌘f")
+}
+
+// Reject fragments of words. Queries preserve the user's original case.
+pub(super) fn literal(goal: &str, target: &str) -> bool {
+    goal.match_indices(target).any(|(i, _)| {
+        !(target.starts_with(char::is_alphanumeric) && goal[..i].ends_with(char::is_alphanumeric)
+            || target.ends_with(char::is_alphanumeric)
+                && goal[i + target.len()..].starts_with(char::is_alphanumeric))
+    })
+}
+
 fn explicit_path(lower: &str) -> Option<Step> {
     let rest = lower.strip_prefix("open ")?;
     if !rest.contains('→') {
@@ -105,25 +149,7 @@ fn explicit_path(lower: &str) -> Option<Step> {
             return None;
         }
     }
-    if words(lower).any(|s| {
-        matches!(
-            s,
-            "not"
-                | "never"
-                | "cancel"
-                | "stop"
-                | "ignore"
-                | "unless"
-                | "if"
-                | "instead"
-                | "except"
-                | "without"
-                | "dont"
-                | "don"
-                | "before"
-                | "after"
-        )
-    }) {
+    if qualified(lower) {
         return None;
     }
     let mut targets = Vec::<String>::new();

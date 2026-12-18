@@ -90,6 +90,7 @@ struct Focus {
     handle: AXUIElement,
     name: String,
     editable: bool,
+    search: bool,
     // Keep the receiver's value and selection local so an edit made while
     // the planner or user is thinking invalidates the proposed keystroke.
     value: Option<CFType>,
@@ -119,6 +120,18 @@ fn receives_text(
         }
         Err(_) => false,
     }
+}
+
+// An arbitrary AX label containing the word "search" is not a search field.
+fn search_field(role: &str, subrole: &str, label: &str) -> bool {
+    role == "AXSearchField"
+        || (role == "AXTextField"
+            && (subrole == "AXSearchField"
+                || (subrole.is_empty()
+                    && matches!(
+                        label.trim().to_lowercase().as_str(),
+                        "find" | "search" | "suchen" | "suche"
+                    ))))
 }
 
 #[allow(unsafe_code)]
@@ -179,6 +192,7 @@ fn focus(window: &Window) -> Result<Option<Focus>> {
         selection,
         handle,
         editable,
+        search: editable && search_field(&role, &subrole, &label),
         name: excerpt(format!("{role} {subrole} {label}").trim(), 220),
     }))
 }
@@ -195,6 +209,7 @@ pub(crate) struct Frame {
     pub labels: HashMap<usize, String>,
     pub controls_incomplete: bool,
     pub focused: Option<String>,
+    pub search_focused: bool,
     focus: Option<Focus>,
     title: String,
     elements: HashMap<usize, WindowElement>,
@@ -221,6 +236,7 @@ impl Frame {
         Self {
             window,
             title,
+            search_focused: focus.as_ref().is_some_and(|f| f.search),
             focused: focus.as_ref().map(|f| f.name.clone()),
             focus,
             text: String::new(),
@@ -563,7 +579,12 @@ impl Driver {
         Ok(frame)
     }
 
-    pub(crate) fn act(&self, frame: &Frame, action: &Action) -> Result<()> {
+    pub(crate) fn act(
+        &self,
+        frame: &Frame,
+        action: &Action,
+        preflight: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
         self.wake.set(None);
         self.alive()?;
         if !frame.current(self.latest.replace(0)) {
@@ -665,10 +686,18 @@ impl Driver {
             }
         };
         let json = background(frame, args)?;
+        preflight()?;
         self.alive()?;
         // Arm after preflight and before dispatch, so notifications that
         // arrive during delivery are queued for the first verification.
         let wake = ax_wake::Watch::arm(&frame.window);
+        // The active-window check may itself be slow. The user can change
+        // editors without switching windows, including during a Find.
+        if matches!(action, Action::Type { .. } | Action::Key { .. })
+            && focus(&frame.window)? != frame.focus
+        {
+            return Err(STALE);
+        }
         self.alive()?;
         let reply = self
             .runtime
@@ -773,6 +802,16 @@ mod tests {
         ] {
             assert!(!receives_text(role, absent, unexpected));
         }
+    }
+
+    #[test]
+    fn search_must_be_an_editable_role_with_explicit_search_evidence() {
+        assert!(search_field("AXTextField", "AXSearchField", ""));
+        assert!(search_field("AXSearchField", "", "Query"));
+        assert!(search_field("AXTextField", "", "Suchen"));
+        assert!(!search_field("AXTextField", "", "Search notes"));
+        assert!(!search_field("AXTextArea", "", "AXSearchField"));
+        assert!(!search_field("AXButton", "", "Search"));
     }
 
     fn frame() -> Frame {

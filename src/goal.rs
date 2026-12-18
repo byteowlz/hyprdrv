@@ -1,6 +1,9 @@
 //! A goal owns all of its observations, app grants and progress. One proposal
 //! consumes one frame. A receipt is evidence for the next turn, never a macro.
 use std::collections::VecDeque;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
@@ -9,6 +12,7 @@ use serde_json::json;
 use crate::commands;
 use crate::cua::{Frame, Window};
 use crate::planner::Step;
+use crate::planner::sequence::{Command, Record};
 use crate::retrieval;
 use crate::timing::Timing;
 
@@ -63,6 +67,36 @@ pub(crate) enum Action {
 pub(crate) enum Plan {
     Changed,
     Ready(Step, Option<feedback::Hint>),
+    Sequence(Command, Option<feedback::Hint>, Option<Feed>),
+}
+
+// One consumer on the desktop worker. A failed tail also revokes earlier
+// records that are still queued or waiting on a fresh window check.
+pub(crate) struct Feed {
+    pub records: Receiver<Result<Record>>,
+    pub failed: Arc<AtomicBool>,
+}
+
+const INTERRUPTED: &str = "The planner stream stopped. Check the last action before retrying.";
+
+impl Feed {
+    fn check(&self) -> Result<()> {
+        if self.failed.load(Ordering::Acquire) {
+            Err(INTERRUPTED)
+        } else {
+            Ok(())
+        }
+    }
+
+    pub(crate) fn accept(self, record: Record, hint: Option<feedback::Hint>) -> Result<Plan> {
+        self.check()?;
+        Ok(match record {
+            Record::Single(step) => Plan::Ready(step, hint),
+            Record::Sequence { command, more } => {
+                Plan::Sequence(command, hint, more.then_some(self))
+            }
+        })
+    }
 }
 
 pub(crate) trait Host {
@@ -76,9 +110,15 @@ pub(crate) trait Host {
         current: Option<&mut Frame>,
         outcome: Option<feedback::Evidence>,
     ) -> Result<Plan>;
+    fn receive(&self, current: &mut Frame, feed: &Feed) -> Result<Record>;
     fn windows(&self) -> Result<Vec<Window>>;
     fn observe(&self, window: &Window, vision: bool) -> Result<Frame>;
-    fn input(&self, frame: &Frame, action: &Action) -> Result<()>;
+    fn input(
+        &self,
+        frame: &Frame,
+        action: &Action,
+        preflight: impl FnOnce() -> Result<()>,
+    ) -> Result<()>;
     fn launch(&self, name: &str) -> Result<String>;
     fn shortcut(&self, shortcut: commands::Action) -> Result<String>;
     fn choose_control(
@@ -134,6 +174,12 @@ fn receipt(action: &Action, frame: &Frame) -> String {
     }
 }
 
+enum Expect {
+    Change,
+    Navigation(usize),
+    Search,
+}
+
 // Keep old handles pinned during verification. A sheet, another app or a
 // new document may replace the old target. Renew the window choices, but
 // never silently transfer input or screenshot permission to the new one.
@@ -143,7 +189,7 @@ fn refresh(
     windows: &mut Vec<Window>,
     check: impl Fn() -> Result<()>,
     delays: &[u64],
-    destination: Option<usize>,
+    expected: Expect,
 ) -> Result<Option<Frame>> {
     let mut latest = None;
     for &delay in delays {
@@ -152,16 +198,17 @@ fn refresh(
         match host.observe(&current.window, current.image.is_some()) {
             Ok(observed) => {
                 // Focus may move before a new title or selection arrives.
-                let changed = destination.map_or_else(
-                    || observed.changed_from(current),
-                    |index| route::arrived(current, &observed, index),
-                );
+                let changed = match expected {
+                    Expect::Change => observed.changed_from(current),
+                    Expect::Navigation(index) => route::arrived(current, &observed, index),
+                    Expect::Search => observed.search_focused,
+                };
                 latest = Some(observed);
                 if changed {
                     break;
                 }
             }
-            Err(crate::cua::STALE) if destination.is_some() => {
+            Err(crate::cua::STALE) if !matches!(expected, Expect::Change) => {
                 latest = None;
                 continue;
             }
@@ -253,6 +300,56 @@ fn reconcile(step: Step, hint: Option<feedback::Hint>, receipts: &mut Vec<String
     intervention
 }
 
+// A streaming request may supply names and a literal query, never a handle.
+// Resolve the name against the current frame after feedback is reconciled.
+fn streamed_step(
+    command: Command,
+    goal: &str,
+    frame: Option<&Frame>,
+    windows: &[Window],
+) -> Result<Step> {
+    if route::qualified(&goal.to_lowercase()) {
+        return Err(INTERRUPTED);
+    }
+    if let Some(f) = frame
+        && (!f.window.active
+            || f.image.is_some()
+            || !windows.iter().any(|w| w.active && same(w, &f.window)))
+    {
+        return Err(crate::cua::STALE);
+    }
+    match command {
+        Command::Target(name) if route::literal(&goal.to_lowercase(), &name.to_lowercase()) => {
+            Ok(Step::Navigate {
+                window: 0,
+                targets: vec![name],
+            })
+        }
+        Command::Target(_) => Err(INTERRUPTED),
+        Command::Find => {
+            if !route::find_request(goal) {
+                return Err(INTERRUPTED);
+            }
+            let current = frame.ok_or(NO_FRAME)?;
+            if current.search_focused || current.focused.is_none() {
+                return Err("Find needs a current window with focus outside the search field.");
+            }
+            Ok(Step::Input(Action::Key {
+                key: "f".into(),
+                modifiers: vec!["cmd".into()],
+            }))
+        }
+        Command::Query(text) => {
+            if !route::literal(goal, &text) || !frame.is_some_and(|f| f.search_focused) {
+                return Err(
+                    "Find did not confirm the search field and literal query. Nothing typed.",
+                );
+            }
+            Ok(Step::Input(Action::Type { text }))
+        }
+    }
+}
+
 pub(crate) fn execute(host: &impl Host, goal: &str, initial: Option<String>) -> Result<String> {
     let started = Instant::now();
     let check = || {
@@ -285,6 +382,7 @@ pub(crate) fn execute(host: &impl Host, goal: &str, initial: Option<String>) -> 
     let mut last_input: Option<(Frame, Action)> = None;
     let mut last_launch = None;
     let mut path = VecDeque::<String>::new();
+    let mut stream: Option<Feed> = None;
     let mut interrupted = false;
     let mut pending = false;
     let mut handoff = false;
@@ -293,6 +391,7 @@ pub(crate) fn execute(host: &impl Host, goal: &str, initial: Option<String>) -> 
     for turn in 1..=MAX_TURNS {
         check()?;
         let mut selected = None;
+        let mut streamed = false;
         if let Some(target) = path.pop_front() {
             host.status(&format!("Finding {target}…"))?;
             if let Some(f) = &mut frame
@@ -301,6 +400,9 @@ pub(crate) fn execute(host: &impl Host, goal: &str, initial: Option<String>) -> 
             {
                 selected = Some(index);
             } else {
+                if stream.is_some() {
+                    return Err(INTERRUPTED);
+                }
                 path.clear();
                 direct = false;
                 interrupted = true;
@@ -317,21 +419,36 @@ pub(crate) fn execute(host: &impl Host, goal: &str, initial: Option<String>) -> 
             first
         } else {
             direct = false;
-            host.status(&format!("Planning · Step {turn} of {MAX_TURNS}"))?;
-            let items = evidence(
-                goal,
-                &windows,
-                frame.as_ref(),
-                &receipts,
-                prior.as_deref(),
-                host.rerank(),
-            );
-            check()?;
-            time.mark("prepare");
-            let plan = host.plan(goal, &items, frame.as_mut(), outcome.take())?;
+            let plan = if let Some(feed) = stream.take() {
+                // The old record may have opened a sheet, lost focus, or
+                // produced no observable effect. Never carry input across it.
+                if pending || handoff || interrupted || !verified {
+                    return Err(NO_PROGRESS);
+                }
+                let current = frame.as_mut().ok_or(NO_FRAME)?;
+                feed.check()?;
+                let record = host.receive(current, &feed)?;
+                if matches!(record, Record::Single(_)) {
+                    return Err(INTERRUPTED);
+                }
+                feed.accept(record, None)?
+            } else {
+                host.status(&format!("Planning · Step {turn} of {MAX_TURNS}"))?;
+                let items = evidence(
+                    goal,
+                    &windows,
+                    frame.as_ref(),
+                    &receipts,
+                    prior.as_deref(),
+                    host.rerank(),
+                );
+                check()?;
+                time.mark("prepare");
+                host.plan(goal, &items, frame.as_mut(), outcome.take())?
+            };
             check()?;
             time.mark("planner");
-            match plan {
+            let (step, hint) = match plan {
                 Plan::Changed => {
                     // A newer read superseded this proposal. Never dispatch it,
                     // claim a result, or let a repaint clear a pending effect.
@@ -343,15 +460,26 @@ pub(crate) fn execute(host: &impl Host, goal: &str, initial: Option<String>) -> 
                     receipts.push("Window changed during planning. Discarded the proposal. Use the current evidence.".into());
                     continue;
                 }
-                Plan::Ready(step, hint) => {
-                    changes = 0;
-                    let Some(step) = reconcile(step, hint, &mut receipts) else {
-                        // One fresh plan without another decision on the same pair.
-                        continue;
-                    };
-                    step
+                Plan::Ready(step, hint) => (step, hint),
+                Plan::Sequence(command, hint, tail) => {
+                    if pending || handoff || interrupted {
+                        return Err(NO_PROGRESS);
+                    }
+                    let step = streamed_step(command, goal, frame.as_ref(), &windows)?;
+                    streamed = true;
+                    stream = tail;
+                    (step, hint)
                 }
+            };
+            changes = 0;
+            let Some(step) = reconcile(step, hint, &mut receipts) else {
+                stream = None;
+                continue;
+            };
+            if matches!(step, Step::Wait) {
+                stream = None;
             }
+            step
         };
         check()?;
         if (pending || handoff)
@@ -362,16 +490,28 @@ pub(crate) fn execute(host: &impl Host, goal: &str, initial: Option<String>) -> 
         {
             return Err(NO_PROGRESS);
         }
-        // A route always starts at the same consent and observation boundary
-        // as a one-off read. It never contains executable input or a token.
+        // Reuse a freshly checked view for streamed targets. When none has
+        // been read yet, begin with the normal observation and consent path.
         let proposal = if let Step::Navigate { window, targets } = proposal {
             if interrupted && targets.len() != 1 {
                 return Err("Navigation stalled. Try a more specific target.");
             }
-            path = targets.into();
-            Step::Observe {
-                window,
-                vision: false,
+            if streamed && let Some(f) = frame.as_mut() {
+                let name = targets.first().ok_or(INTERRUPTED)?;
+                let index = route::select(host, goal, f, name, true)?.ok_or(
+                    "Couldn’t confirm one matching navigation control. Navigation stopped.",
+                )?;
+                selected = Some(index);
+                Step::Input(Action::Click { index })
+            } else {
+                if streamed {
+                    direct = true;
+                }
+                path = targets.into();
+                Step::Observe {
+                    window,
+                    vision: false,
+                }
             }
         } else {
             proposal
@@ -451,7 +591,9 @@ pub(crate) fn execute(host: &impl Host, goal: &str, initial: Option<String>) -> 
             }
             Step::Wait => {
                 let previous = frame.take().ok_or(NO_FRAME)?;
-                if let Some(next) = refresh(host, &previous, &mut windows, check, &[450], None)? {
+                if let Some(next) =
+                    refresh(host, &previous, &mut windows, check, &[450], Expect::Change)?
+                {
                     if !next.changed_from(&previous) {
                         idle += 1;
                     } else {
@@ -489,17 +631,22 @@ pub(crate) fn execute(host: &impl Host, goal: &str, initial: Option<String>) -> 
                 check()?;
                 host.status(&format!("{} · {description}", current.window.app))?;
                 check()?;
-                // A classifier call may have taken long enough for the user
-                // to change windows. A stale active flag cannot grant a hop.
-                if selected.is_some()
-                    && !app_list(host)?
-                        .iter()
-                        .any(|w| w.active && same(w, &current.window))
-                {
-                    return Err("The active window changed. Navigation stopped.");
-                }
-                check()?;
-                host.input(&current, &action)?;
+                // Recheck after the driver's AX preflight. A slow read or
+                // review can outlive both a window and a streaming request.
+                host.input(&current, &action, || {
+                    if (selected.is_some() || streamed)
+                        && !app_list(host)?
+                            .iter()
+                            .any(|w| w.active && same(w, &current.window))
+                    {
+                        return Err("The active window changed. Navigation stopped.");
+                    }
+                    check()?;
+                    if let Some(feed) = &stream {
+                        feed.check()?;
+                    }
+                    Ok(())
+                })?;
                 time.mark("input");
                 let next = refresh(
                     host,
@@ -507,7 +654,11 @@ pub(crate) fn execute(host: &impl Host, goal: &str, initial: Option<String>) -> 
                     &mut windows,
                     check,
                     &[65, 180, 360],
-                    selected,
+                    match selected {
+                        Some(index) => Expect::Navigation(index),
+                        None if streamed && stream.is_some() => Expect::Search,
+                        None => Expect::Change,
+                    },
                 )?;
                 handoff = next.is_none();
                 verified = next.as_ref().is_some_and(|f| f.changed_from(&current));
@@ -519,6 +670,9 @@ pub(crate) fn execute(host: &impl Host, goal: &str, initial: Option<String>) -> 
                         .is_some_and(|new| route::arrived(&current, new, index))
                         && windows.iter().any(|w| same(w, &current.window) && w.active);
                     if !arrived {
+                        if stream.is_some() || streamed {
+                            return Err(NO_PROGRESS);
+                        }
                         path.clear();
                         interrupted = true;
                         verified = false;
@@ -541,7 +695,8 @@ pub(crate) fn execute(host: &impl Host, goal: &str, initial: Option<String>) -> 
                 // Deterministically verified hops need no decision call.
                 // Everything else can get a second opinion in parallel with
                 // the next planning turn, never with the next dispatch.
-                if (selected.is_none() || interrupted_here)
+                if stream.is_none()
+                    && (selected.is_none() || interrupted_here)
                     && windows.iter().any(|w| w.active && same(w, &current.window))
                     && let Some(after) = next.as_ref()
                 {

@@ -15,8 +15,12 @@ use serde::Deserialize;
 
 use crate::fast::{self, Choice};
 use crate::goal::{feedback, route};
+use crate::planner::sequence::{Command, Decoder, Record};
 use crate::planner::{self, Step};
 use crate::preferences::{self, Kind, Preferences};
+
+#[path = "stream.rs"]
+mod stream;
 
 #[derive(Deserialize)]
 struct Listener {
@@ -34,6 +38,7 @@ pub(crate) struct Gateway {
     route: Preferences,
     endpoint: Endpoint,
     local_decider: Option<u16>,
+    pub(crate) streaming: bool,
     client: Client,
 }
 
@@ -297,6 +302,7 @@ impl Gateway {
             route,
             endpoint,
             local_decider,
+            streaming: std::env::var("HYPRDRV_PLANNER_STREAM").as_deref() != Ok("0"),
             client,
         })
     }
@@ -347,16 +353,66 @@ impl Gateway {
         &self.route.model
     }
 
-    pub fn plan(
+    pub(crate) fn plan(
         &self,
         goal: &str,
         observations: &[String],
         image: Option<&str>,
-    ) -> Result<Step, &'static str> {
+        mut emit: impl FnMut(Command) -> Result<(), &'static str>,
+    ) -> Result<Record, &'static str> {
         let local_time = chrono::Local::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, false);
-        let body = planner::request(self.model(), goal, &local_time, observations, image)?;
-        let reply = self.post(&self.route.provider, "chat/completions", &body)?;
-        planner::parse(&reply)
+        let mut body = planner::request(
+            self.model(),
+            goal,
+            &local_time,
+            observations,
+            image,
+            self.streaming,
+        )?;
+        // Provider-specific capability. Leave the field absent by default
+        // and never retry a rejected request with the user's evidence.
+        if std::env::var("HYPRDRV_PLANNER_REASONING").as_deref() == Ok("none") {
+            body["reasoning_effort"] = "none".into();
+        }
+        let mut timing = crate::timing::Timing::new();
+        let request =
+            self.endpoint
+                .request(&self.client, &self.route.provider, "chat/completions")?;
+        let response = Self::response(
+            authorize(request, &self.route.key).json(&body),
+            self.route.kind,
+        )?;
+        let events = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|s| {
+                s.split(';')
+                    .next()
+                    .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("text/event-stream"))
+            });
+
+        let mut deliver = |command| {
+            timing.mark("planner_record");
+            emit(command)
+        };
+        // A provider can ignore stream:true. Accept a complete JSON reply
+        // on this same request. Never resend evidence or replay a prefix.
+        let result = if events && self.streaming {
+            let mut decoder = Decoder::default();
+            stream::read(response, |text| decoder.push(text, &mut deliver))?;
+            decoder.finish(deliver)
+        } else {
+            let reply = Self::json(response, 262144)?;
+            let raw = planner::message(&reply)?;
+            if self.streaming {
+                Decoder::buffered(raw, deliver)
+            } else {
+                planner::parse_content(raw).map(Record::Single)
+            }
+        };
+        timing.mark("planner_done");
+        result
     }
 
     pub(crate) fn control_model(&self) -> Option<&str> {
@@ -432,6 +488,13 @@ impl Gateway {
         limit: u64,
         kind: Kind,
     ) -> Result<serde_json::Value, &'static str> {
+        Self::json(Self::response(request, kind)?, limit)
+    }
+
+    fn response(
+        request: RequestBuilder,
+        kind: Kind,
+    ) -> Result<reqwest::blocking::Response, &'static str> {
         let response = request.send().map_err(|_| UNAVAILABLE)?;
         match response.status().as_u16() {
             200 => {}
@@ -448,6 +511,10 @@ impl Gateway {
             429 => return Err("Provider rate limit reached."),
             _ => return Err(UNAVAILABLE),
         }
+        Ok(response)
+    }
+
+    fn json(response: impl Read, limit: u64) -> Result<serde_json::Value, &'static str> {
         let mut bytes = Vec::new();
         response
             .take(limit + 1)
@@ -509,15 +576,20 @@ impl Gateway {
         }
         if !cancelled() {
             let start = Instant::now();
-            let result = self.plan(QUESTION, &[], None).map(|p| match p {
-                Step::Act(a) => a.id,
-                Step::Observe { .. } => "observe",
-                Step::Navigate { .. } => "navigate",
-                Step::Launch(_) => "launch",
-                Step::Input(_) => "input",
-                Step::Wait => "wait",
-                Step::Answer(_) => "answer",
-                Step::Ask(_) => "ask",
+            let result = self.plan(QUESTION, &[], None, |_| Ok(())).map(|record| {
+                let Record::Single(p) = record else {
+                    return "sequence";
+                };
+                match p {
+                    Step::Act(a) => a.id,
+                    Step::Observe { .. } => "observe",
+                    Step::Navigate { .. } => "navigate",
+                    Step::Launch(_) => "launch",
+                    Step::Input(_) => "input",
+                    Step::Wait => "wait",
+                    Step::Answer(_) => "answer",
+                    Step::Ask(_) => "ask",
+                }
             });
             probes.push(Probe {
                 name: "Planner",
@@ -754,7 +826,10 @@ mod tests {
         assert_eq!(catalog.planners[0].model, p.model);
         let api = Gateway::connect(root, p).unwrap();
         assert_eq!(api.decide("example"), Ok(Choice::Plan));
-        assert!(matches!(api.plan("example", &[], None), Ok(Step::Wait)));
+        assert!(matches!(
+            api.plan("example", &[], None, |_| panic!("unexpected sequence")),
+            Ok(Record::Single(Step::Wait))
+        ));
         let window = crate::cua::Window {
             pid: 7,
             id: 21,

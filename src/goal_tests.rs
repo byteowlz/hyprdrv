@@ -2,11 +2,18 @@
 //! No fixture is linked into the shipped app.
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
+use std::sync::mpsc;
+
+use crate::driver::jobs::Turn;
+use crate::gateway::Gateway;
 
 use super::*;
 
 struct Script {
     steps: RefCell<VecDeque<Step>>,
+    plan: Cell<Option<Plan>>,
+    gateway: Cell<Option<Gateway>>,
+    dispatched: Cell<Option<mpsc::Sender<()>>>,
     requests: RefCell<Vec<Vec<String>>>,
     actions: RefCell<Vec<Action>>,
     reviews: RefCell<Vec<String>>,
@@ -14,6 +21,7 @@ struct Script {
     deny: bool,
     cancelled: Cell<bool>,
     cancel_on_input: bool,
+    cancel_on_receive: bool,
     frozen: bool,
     window_reads: Cell<usize>,
     observations: Cell<usize>,
@@ -31,6 +39,9 @@ impl Script {
     fn new(steps: Vec<Step>) -> Self {
         Self {
             steps: RefCell::new(steps.into()),
+            plan: Cell::default(),
+            gateway: Cell::default(),
+            dispatched: Cell::default(),
             requests: RefCell::default(),
             actions: RefCell::default(),
             reviews: RefCell::default(),
@@ -38,6 +49,7 @@ impl Script {
             deny: false,
             cancelled: Cell::new(false),
             cancel_on_input: false,
+            cancel_on_receive: false,
             frozen: false,
             window_reads: Cell::new(0),
             observations: Cell::new(0),
@@ -73,6 +85,14 @@ fn window(id: u64) -> Window {
 }
 
 impl Host for Script {
+    fn receive(&self, _: &mut Frame, feed: &Feed) -> Result<Record> {
+        if self.cancel_on_receive {
+            self.cancelled.set(true);
+        }
+        feed.records
+            .recv_timeout(Duration::from_secs(2))
+            .map_err(|_| INTERRUPTED)?
+    }
     fn windows(&self) -> Result<Vec<Window>> {
         let n = self.window_reads.get();
         self.window_reads.set(n + 1);
@@ -124,6 +144,8 @@ impl Host for Script {
             // The input window can lose focus before the refreshed app list arrives.
             let mut frame = Frame::synthetic(window.clone(), page.text.clone());
             frame.labels.clone_from(&page.labels);
+            frame.focused.clone_from(&page.focused);
+            frame.search_focused = page.search_focused;
             frame.controls_incomplete = page.controls_incomplete;
             return Ok(frame);
         }
@@ -138,7 +160,7 @@ impl Host for Script {
     }
     fn plan(
         &self,
-        _: &str,
+        goal: &str,
         observations: &[String],
         current: Option<&mut Frame>,
         outcome: Option<feedback::Evidence>,
@@ -146,6 +168,17 @@ impl Host for Script {
         let image = current.as_ref().and_then(|f| f.image.as_deref());
         self.requests.borrow_mut().push(observations.to_vec());
         self.images.borrow_mut().push(image.is_some());
+        if let Some(api) = self.gateway.take() {
+            let turn = Turn::start(&api, &Arc::default(), goal, observations, None, outcome)?;
+            return turn.finish(|rx| {
+                rx.recv_timeout(Duration::from_secs(3))
+                    .map(Some)
+                    .map_err(|_| INTERRUPTED)
+            });
+        }
+        if let Some(plan) = self.plan.take() {
+            return Ok(plan);
+        }
         let next = self
             .steps
             .borrow_mut()
@@ -177,12 +210,21 @@ impl Host for Script {
         }
         Ok(self.choice)
     }
-    fn input(&self, frame: &Frame, action: &Action) -> Result<()> {
+    fn input(
+        &self,
+        frame: &Frame,
+        action: &Action,
+        preflight: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        preflight()?;
         if let Some(page) = self.pages.get(self.actions.borrow().len()) {
             assert_eq!(frame.text, page.text);
             assert_eq!(frame.labels, page.labels);
         }
         self.actions.borrow_mut().push(action.clone());
+        if let Some(tx) = self.dispatched.take() {
+            tx.send(()).unwrap();
+        }
         Ok(())
     }
     fn review(&self, label: String) -> Result<()> {
@@ -799,4 +841,255 @@ fn feedback_can_only_defer_actions_and_cannot_verify_success() {
     host.hint.set(Some(Complete));
     assert!(host.run().is_err());
     assert_eq!(host.actions.borrow().len(), 1);
+}
+
+#[test]
+fn desktop_dispatches_before_the_server_releases_the_next_command() {
+    use crate::preferences::{Kind, Preferences};
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpListener;
+    use std::path::Path;
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut api = Gateway::connect(
+        Path::new("/no-listener"),
+        Preferences {
+            kind: Kind::OpenAi,
+            provider: "openai".into(),
+            model: "example/model".into(),
+            base_url: format!("http://{}", server.local_addr().unwrap()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    api.streaming = true;
+    let (tx, rx) = mpsc::channel();
+    let serve = std::thread::spawn(move || {
+        let (mut client, _) = server.accept().unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let mut reader = BufReader::new(&client);
+        let mut header = String::new();
+        while !header.ends_with("\r\n\r\n") {
+            assert!(reader.read_line(&mut header).unwrap() > 0);
+        }
+        let length: usize = header
+            .to_lowercase()
+            .lines()
+            .find_map(|s| s.strip_prefix("content-length: "))
+            .unwrap()
+            .parse()
+            .unwrap();
+        let mut body = vec![0; length];
+        reader.read_exact(&mut body).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&body).unwrap()["stream"],
+            true
+        );
+        write!(client,"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nConnection: close\r\n\r\n").unwrap();
+        let event = |text: &str, reason: Option<&str>| json!({"choices":[{"index":0,"delta":{"content":text},"finish_reason":reason}]});
+        write!(
+            client,
+            "data: {}\n\n",
+            event(r#"{"steps":[{"target":"Inbox"},"#, None)
+        )
+        .unwrap();
+        client.flush().unwrap();
+        // This would deadlock if any layer buffered the whole HTTP response.
+        rx.recv_timeout(Duration::from_secs(2))
+            .expect("first click before reply completion");
+        write!(
+            client,
+            "data: {}\n\ndata: [DONE]\n\n",
+            event(r#"{"target":"Invoices"}]}"#, Some("stop"))
+        )
+        .unwrap();
+    });
+    let host = Script::new(vec![answer()]).with_pages(vec![
+        page("Mail", &[(12, "AXButton Inbox"), (8, "AXLink Invoices")]),
+        page("Inbox", &[(8, "AXButton Send"), (42, "AXLink Invoices")]),
+        page("Invoices", &[]),
+    ]);
+    host.gateway.set(Some(api));
+    host.dispatched.set(Some(tx));
+    let result = execute(
+        &host,
+        "In the frontmost window, open Inbox, then Invoices.",
+        None,
+    );
+    serve.join().unwrap();
+    assert_eq!(result, Ok("One result.".into()));
+    assert_eq!(
+        *host.actions.borrow(),
+        [Action::Click { index: 12 }, Action::Click { index: 42 }]
+    );
+    assert!(host.reviews.borrow().is_empty());
+    assert_eq!(host.observations.get(), 3);
+    assert_eq!(host.requests.borrow().len(), 2);
+}
+
+fn sequence(first: Command, last: Result<Command>, hint: Option<feedback::Hint>) -> Plan {
+    let (tx, records) = mpsc::channel();
+    tx.send(last.map(|command| Record::Sequence {
+        command,
+        more: false,
+    }))
+    .unwrap();
+    Plan::Sequence(
+        first,
+        hint,
+        Some(Feed {
+            records,
+            failed: Arc::default(),
+        }),
+    )
+}
+
+fn find_host(search: bool, last: Result<Command>) -> Script {
+    let mut start = page("Text", &[]);
+    start.focused = Some("AXTextArea".into());
+    let mut field = page("Find", &[]);
+    field.focused = Some(
+        if search {
+            "AXTextField AXSearchField"
+        } else {
+            "AXTextArea"
+        }
+        .into(),
+    );
+    field.search_focused = search;
+    let host = Script::new(vec![answer()]).with_pages(vec![start, field, page("Result", &[])]);
+    host.plan.set(Some(sequence(Command::Find, last, None)));
+    host
+}
+
+const FIND: &str = "In this window, find the literal phrase blue sky.";
+
+#[test]
+fn streamed_find_waits_for_focus_then_types_once_without_return() {
+    let host = find_host(true, Ok(Command::Query("blue sky".into())));
+    host.transition.set(Some(page("Loading", &[])));
+    assert_eq!(execute(&host, FIND, None), Ok("One result.".into()));
+    assert_eq!(
+        *host.actions.borrow(),
+        [
+            Action::Key {
+                key: "f".into(),
+                modifiers: vec!["cmd".into()]
+            },
+            Action::Type {
+                text: "blue sky".into()
+            }
+        ]
+    );
+    assert_eq!(host.requests.borrow().len(), 2);
+    assert!(host.reviews.borrow().is_empty());
+}
+
+#[test]
+fn streamed_query_expires_on_bad_focus_missing_literal_stall_or_failed_tail() {
+    for (field, query, frozen) in [
+        (false, Ok("blue sky"), false),
+        (true, Ok("invented"), false),
+        (true, Ok("lue"), false),
+        (true, Ok("blue sky"), true),
+        (true, Err(INTERRUPTED), false),
+    ] {
+        let mut host = find_host(field, query.map(|s| Command::Query(s.into())));
+        host.frozen = frozen;
+        assert!(execute(&host, FIND, None).is_err());
+        assert_eq!(host.actions.borrow().len(), 1);
+    }
+    let mut host = find_host(true, Ok(Command::Query("blue sky".into())));
+    host.pages[0].search_focused = true;
+    assert!(execute(&host, FIND, None).is_err());
+    assert!(host.actions.borrow().is_empty());
+}
+
+#[test]
+fn streamed_navigation_is_literal_unique_and_routine_only() {
+    for (goal, name, controls) in [
+        ("open Inbox then Invoices", "box", vec![(0, "AXLink box")]),
+        (
+            "do not open Inbox then Invoices",
+            "Inbox",
+            vec![(0, "AXLink Inbox")],
+        ),
+        (
+            "open Inbox then Invoices",
+            "Inbox",
+            vec![(0, "AXLink Inbox"), (1, "AXLink Inbox")],
+        ),
+        (
+            "open Send then Invoices",
+            "Send",
+            vec![(0, "AXButton Send")],
+        ),
+    ] {
+        let host = Script::new(vec![]).with_pages(vec![page("Mail", &controls)]);
+        host.plan.set(Some(sequence(
+            Command::Target(name.into()),
+            Ok(Command::Target("Invoices".into())),
+            None,
+        )));
+        assert!(execute(&host, &format!("In this window, please {goal}"), None).is_err());
+        assert!(host.actions.borrow().is_empty());
+    }
+}
+
+#[test]
+fn invalidation_and_feedback_discard_queued_records() {
+    let host = find_host(true, Ok(Command::Query("blue sky".into())));
+    let plan = host.plan.take().unwrap();
+    let Plan::Sequence(_, _, Some(feed)) = &plan else {
+        unreachable!()
+    };
+    feed.failed.store(true, Ordering::Release);
+    host.plan.set(Some(plan));
+    assert_eq!(execute(&host, FIND, None), Err(INTERRUPTED));
+    assert!(host.actions.borrow().is_empty());
+    for hint in [feedback::Hint::Replan, feedback::Hint::Wait] {
+        let host = find_host(true, Ok(Command::Query("blue sky".into())));
+        host.plan.set(Some(sequence(
+            Command::Find,
+            Ok(Command::Query("blue sky".into())),
+            Some(hint),
+        )));
+        assert_eq!(execute(&host, FIND, None), Ok("One result.".into()));
+        assert!(host.actions.borrow().is_empty());
+    }
+}
+
+#[test]
+fn cancel_or_switch_windows_after_find_prevents_typing() {
+    let mut host = find_host(true, Ok(Command::Query("blue sky".into())));
+    host.cancel_on_receive = true;
+    assert_eq!(execute(&host, FIND, None), Err("stopped"));
+    assert_eq!(host.actions.borrow().len(), 1);
+    let mut host = find_host(true, Ok(Command::Query("blue sky".into())));
+    host.pages[1].window.active = false;
+    assert!(execute(&host, FIND, None).is_err());
+    assert_eq!(host.actions.borrow().len(), 1);
+}
+
+#[test]
+fn streamed_literal_still_needs_review_for_a_url() {
+    let mut host = find_host(true, Ok(Command::Query("https://example.org".into())));
+    host.deny = true;
+    assert_eq!(
+        execute(&host, "In this window, find https://example.org", None),
+        Err("refused")
+    );
+    assert_eq!(host.reviews.borrow().len(), 1);
+    assert_eq!(host.actions.borrow().len(), 1);
+}
+
+#[test]
+fn streamed_find_cannot_start_from_an_unrelated_goal() {
+    let host = find_host(true, Ok(Command::Query("blue sky".into())));
+    assert_eq!(
+        execute(&host, "In this window, summarize blue sky.", None),
+        Err(INTERRUPTED)
+    );
+    assert!(host.actions.borrow().is_empty());
 }

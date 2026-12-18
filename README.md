@@ -121,6 +121,34 @@ related control labels. It can pick one
 or abstain. A missing decision model, incomplete control list, duplicate
 match or weak score sends the task back to the planner.
 
+### Streaming planner actions
+
+Talk and Pi request streamed chat completions by default. For "In the
+frontmost window, open Inbox, then Invoices", the planner can send two
+to five exact names from the goal. hyprdrv can start after the first
+complete name and its following comma. Each click needs a unique routine
+control in the current window. The next one uses a fresh Accessibility
+read and a confirmed destination.
+
+For "In this window, find the phrase blue sky", hyprdrv can press Cmd+F
+while the planner finishes the query. Typing requires the literal phrase
+in your goal and a newly focused editable search field in the same window.
+This sequence never presses Return. Normal review rules still apply.
+
+The final command and ordinary single steps wait for the full reply.
+Cancelling or losing the stream discards remaining commands. An earlier
+click or Cmd+F may already have happened. Check the window before retrying.
+A provider that returns regular JSON gets one request and no early dispatch.
+For providers that reject streaming, start with
+`HYPRDRV_PLANNER_STREAM=0 just talk`. Set `HYPRDRV_TIMING=1` to compare
+`planner_record` and `planner_done` timings without recording request text.
+
+For a compatible model, try `HYPRDRV_PLANNER_REASONING=none just talk`
+to request `reasoning_effort: "none"` for the session. This can shorten
+the wait for the first command and can reduce accuracy on harder goals.
+Leave it unset for the provider default. Unsupported providers may
+reject the request.
+
 The driver listens for Accessibility changes while checking the result
 of each input. A notification can trigger an earlier read. Timed checks
 still work if the app sends no notification. The next click requires a
