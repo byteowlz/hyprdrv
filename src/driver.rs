@@ -168,6 +168,14 @@ impl goal::Host for Desktop<'_> {
     fn plan(&self, goal: &str, observations: &[String], image: Option<&str>) -> Result<Step> {
         self.gateway.plan(goal, observations, image)
     }
+    fn choose_control(&self, target: &str, names: &[&str]) -> Option<usize> {
+        self.gateway.choose_control(target, names)
+    }
+    fn wait_for_change(&self, millis: u64) {
+        if !self.desktop.wait_for_change(millis) {
+            self.wait(millis);
+        }
+    }
     fn rerank(&self) -> bool {
         crate::retrieval::enabled()
     }
@@ -366,8 +374,12 @@ impl Worker {
             } else {
                 ""
             };
+            let controls = gateway
+                .control_model()
+                .map(|m| format!(" Share navigation labels with {m}."))
+                .unwrap_or_default();
             self.review(format!(
-                "{prefix}Run automatically? Share app names and window text with {} via {}{extra}. Allow navigation, clicks and typing.\n\n{goal}",
+                "{prefix}Run automatically? Share app names and window text with {} via {}{extra}.{controls} Allow navigation, clicks and typing.\n\n{goal}",
                 gateway.model(),gateway.destination()
             ),None,None)?;
         }

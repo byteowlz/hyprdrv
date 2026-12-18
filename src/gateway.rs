@@ -14,6 +14,7 @@ use reqwest::{
 use serde::Deserialize;
 
 use crate::fast::{self, Choice};
+use crate::goal::route;
 use crate::planner::{self, Step};
 use crate::preferences::{self, Kind, Preferences};
 
@@ -31,6 +32,7 @@ struct Server {
 pub(crate) struct Gateway {
     route: Preferences,
     endpoint: Endpoint,
+    local_decider: Option<u16>,
     client: Client,
 }
 
@@ -278,10 +280,21 @@ impl Gateway {
     pub(crate) fn connect(root: &Path, route: Preferences) -> Result<Self, &'static str> {
         validate(&route)?;
         let endpoint = Endpoint::resolve(root, &route)?;
+        // Local control selection is explicitly enabled, independent of the
+        // planner. Neither provider nor listener credentials go to this port.
+        let local_decider = std::env::var_os("HYPRDRV_D31_PORT")
+            .map(|v| {
+                v.to_str()
+                    .and_then(|s| s.parse::<u16>().ok())
+                    .filter(|p| *p > 0)
+                    .ok_or("Invalid HYPRDRV_D31_PORT.")
+            })
+            .transpose()?;
         let client = Self::client()?;
         Ok(Self {
             route,
             endpoint,
+            local_decider,
             client,
         })
     }
@@ -342,6 +355,37 @@ impl Gateway {
         let body = planner::request(self.model(), goal, &local_time, observations, image)?;
         let reply = self.post(&self.route.provider, "chat/completions", &body)?;
         planner::parse(&reply)
+    }
+
+    pub(crate) fn control_model(&self) -> Option<&str> {
+        if self.local_decider.is_some() {
+            Some("vllm-sr/d3.1-nano")
+        } else {
+            (!self.route.decision_provider.is_empty()).then_some(&self.route.decision_model)
+        }
+    }
+
+    fn control_request(&self) -> Option<RequestBuilder> {
+        let req = if let Some(port) = self.local_decider {
+            self.client
+                .post(format!("http://127.0.0.1:{port}/v1/systemone"))
+        } else {
+            let req = self
+                .endpoint
+                .request(&self.client, &self.route.decision_provider, "systemone")
+                .ok()?;
+            authorize(req, &self.route.key)
+        };
+        Some(req.timeout(Duration::from_millis(1500)))
+    }
+
+    pub(crate) fn choose_control(&self, target: &str, names: &[&str]) -> Option<usize> {
+        let model = self.control_model()?;
+        let request = self
+            .control_request()?
+            .json(&route::request(model, target, names));
+        let reply = Self::send(request, 16384, Kind::Eavs).ok()?;
+        route::parse(&reply, model, names)
     }
 
     pub fn decide(&self, goal: &str) -> Result<Choice, &'static str> {
@@ -441,11 +485,25 @@ impl Gateway {
                 result,
             });
         }
+        if self.local_decider.is_some() && !cancelled() {
+            let start = Instant::now();
+            let result = self
+                .choose_control("Today", &["Today"])
+                .filter(|&index| index == 0)
+                .map(|_| "Today")
+                .ok_or("Local control check failed or abstained.");
+            probes.push(Probe {
+                name: "Local controls",
+                ms: start.elapsed().as_millis(),
+                result,
+            });
+        }
         if !cancelled() {
             let start = Instant::now();
             let result = self.plan(QUESTION, &[], None).map(|p| match p {
                 Step::Act(a) => a.id,
                 Step::Observe { .. } => "observe",
+                Step::Navigate { .. } => "navigate",
                 Step::Launch(_) => "launch",
                 Step::Input(_) => "input",
                 Step::Wait => "wait",
@@ -466,10 +524,10 @@ pub fn check() -> Result<(), String> {
     let api = Gateway::load()?.ok_or("Choose a provider and planner in Settings first.")?;
     let probes = api.probe(|| false);
     for p in &probes {
-        let model = if p.name == "Decision" {
-            &api.route.decision_model
-        } else {
-            &api.route.model
+        let model = match p.name {
+            "Decision" => &api.route.decision_model,
+            "Local controls" => api.control_model().unwrap_or(p.name),
+            _ => &api.route.model,
         };
         println!("{}  {} ms  {}", model, p.ms, p.result.unwrap_or_else(|e| e));
     }
@@ -504,6 +562,29 @@ mod tests {
             key: key.into(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn loopback_controls_never_inherit_planner_keys_or_listener_tokens() {
+        let mut api = Gateway::connect(
+            Path::new("/no-listener"),
+            provider("https://example.org/v1", "test-api-key"),
+        )
+        .unwrap();
+        api.local_decider = Some(18000);
+        api.endpoint = Endpoint::Local {
+            port: 18001,
+            token: "other-token".into(),
+        };
+        assert_eq!(api.control_model(), Some("vllm-sr/d3.1-nano"));
+        let request = api.control_request().unwrap().build().unwrap();
+        assert_eq!(
+            request.url().as_str(),
+            "http://127.0.0.1:18000/v1/systemone"
+        );
+        assert!(!request.headers().contains_key("authorization"));
+        assert!(!request.headers().contains_key("x-eavs-token"));
+        assert_eq!(request.timeout(), Some(&Duration::from_millis(1500)));
     }
 
     #[test]

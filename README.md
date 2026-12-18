@@ -63,7 +63,7 @@ For a desktop goal, text in an observed calendar window can reach the selected p
 
 ## What Run allows
 
-Run approves one desktop goal for up to 32 planner turns and five minutes.
+Run approves one desktop goal for up to 32 steps and five minutes.
 The planner gets open app names and bounded text from selected windows,
 including readable field values, document content and control labels. The
 first app is covered by the goal review. Additional apps and the first
@@ -76,7 +76,7 @@ The driver targets one process and window at a time. It can launch apps
 by name, click live controls, type into focused editable fields, send
 supported keys and scroll. Pixel clicks and drags use a fresh matching
 window image. Input is checked again before dispatch. The planner sees
-the updated state after input. An unresolved effect stops further input
+the updated state when it next plans. An unresolved effect stops further input
 unless a fresh observation shows a change. A change alone cannot establish
 that the model interpreted the result correctly.
 
@@ -88,6 +88,22 @@ can make mistakes. Known sensitive windows and detected password fields
 are blocked. Use supervision for important tasks. Some apps lack usable
 Accessibility data or reject targeted background input. There is no
 fallback to global mouse or keyboard control.
+
+### Fast navigation
+
+For a path such as “Open Calendar, then Today”, the planner can give
+hyprdrv up to five names at once. Each step reads the active window
+again. A unique matching label, including a numbered heading, needs no
+model call. For a partial match the configured decision model can see
+the target name and up to three related control labels. It can pick one
+or abstain. A missing decision model, incomplete control list, duplicate
+match or weak score sends the task back to the planner.
+
+The driver listens for Accessibility changes while checking the result
+of each input. A notification can trigger an earlier read. Timed checks
+still work if the app sends no notification. The next click requires a
+new matching title or selection in the same active window. The route
+uses no video stream and cannot approve a consequential action.
 
 ## Use the Mac from Pi
 
@@ -270,6 +286,28 @@ latency and the proposed step. It never opens a calendar or runs the proposal.
 Without a configured provider, a locally installed `~/.cargo/bin/dcsnmkr` can suggest single
 actions for eligible requests using an already cached D3 Lite checkpoint.
 Cold CPU launches can be slow. General goals require a chat planner.
+
+To try a separate local decision model for navigation only, use a
+service-capable build of dcsnmkr with a cached D3.1 Nano checkpoint.
+Start it in one terminal and open hyprdrv in another.
+
+```sh
+dcsnmkr service run --engine d3 --checkpoint d3.1-nano --backend cpu \
+  --speed-profile fast --offline --host 127.0.0.1 --port 18631
+```
+
+```sh
+export HYPRDRV_D31_PORT=18631
+cargo run --locked -- check-models
+cargo run --locked -- talk
+```
+
+Use a trusted loopback service. This experimental CPU text route receives
+the target and candidate labels at `/v1/systemone` without provider keys.
+It has a 1.5 second deadline. The connection test adds a fixed “Today”
+control check. Unset `HYPRDRV_D31_PORT` and restart to use the saved
+decision settings for navigation. The initial shortcut decision and chat
+planner always use the existing configuration.
 
 Optional `HYPRDRV_VQTRS_PORT` sends the goal and control labels to the
 local vqtrs reranker with a 120 ms deadline. Its ranking is a hint.

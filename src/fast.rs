@@ -81,37 +81,7 @@ pub(crate) fn request(model: &str, goal: &str) -> Value {
 
 pub(crate) fn parse(reply: &Value, goal: &str) -> Result<Choice, &'static str> {
     let options = candidates(goal);
-    let answers = reply["answers"].as_object().ok_or(INVALID)?;
-    let route = &reply["answers"]["route"];
-    let winner = route["choice"].as_str().ok_or(INVALID)?;
-    let scores = route["probabilities"].as_object().ok_or(INVALID)?;
-    let confidence = route["confidence"].as_f64().ok_or(INVALID)?;
-    if !reply["error"].is_null()
-        || reply["model"].as_str().is_none_or(|s| s.trim().is_empty())
-        || answers.len() != 1
-        || route["type"] != "choice"
-        || route.as_object().ok_or(INVALID)?.len() != 4
-        || scores.len() != options.len()
-    {
-        return Err(INVALID);
-    }
-
-    let best = scores.get(winner).and_then(Value::as_f64).ok_or(INVALID)?;
-    let mut total = 0.0;
-    for (id, _) in options {
-        let p = scores.get(id).and_then(Value::as_f64).ok_or(INVALID)?;
-        if !(0.0..=1.0).contains(&p) || p > best {
-            return Err(INVALID);
-        }
-        total += p;
-    }
-    // dcsnmkr's TypeSafe choice confidence is relative to a uniform guess.
-    // Validate the wire statistic separately from the local routing threshold.
-    let uniform = 1.0 / scores.len() as f64;
-    let expected = (best - uniform) / (1.0 - uniform);
-    if (total - 1.0).abs() > TOLERANCE || (confidence - expected).abs() > TOLERANCE {
-        return Err(INVALID);
-    }
+    let (winner, best) = validated_choice(reply, "route", options.iter().map(|(id, _)| *id))?;
     if winner == REFUSE {
         return Ok(Choice::Refuse);
     }
@@ -125,6 +95,46 @@ pub(crate) fn parse(reply: &Value, goal: &str) -> Result<Choice, &'static str> {
         .copied()
         .map(Choice::Act)
         .ok_or(INVALID)
+}
+
+pub(crate) fn validated_choice<'r, 'a>(
+    reply: &'r Value,
+    question: &str,
+    options: impl ExactSizeIterator<Item = &'a str>,
+) -> Result<(&'r str, f64), &'static str> {
+    let answers = reply["answers"].as_object().ok_or(INVALID)?;
+    let route = &reply["answers"][question];
+    let winner = route["choice"].as_str().ok_or(INVALID)?;
+    let scores = route["probabilities"].as_object().ok_or(INVALID)?;
+    let confidence = route["confidence"].as_f64().ok_or(INVALID)?;
+    if !reply["error"].is_null()
+        || reply["model"].as_str().is_none_or(|s| s.trim().is_empty())
+        || answers.len() != 1
+        || route["type"] != "choice"
+        || route.as_object().ok_or(INVALID)?.len() != 4
+        || options.len() < 2
+        || scores.len() != options.len()
+    {
+        return Err(INVALID);
+    }
+
+    let best = scores.get(winner).and_then(Value::as_f64).ok_or(INVALID)?;
+    let mut total = 0.0;
+    for id in options {
+        let p = scores.get(id).and_then(Value::as_f64).ok_or(INVALID)?;
+        if !(0.0..=1.0).contains(&p) || p > best {
+            return Err(INVALID);
+        }
+        total += p;
+    }
+    // dcsnmkr's TypeSafe choice confidence is relative to a uniform guess.
+    // Validate the wire statistic separately from the local routing threshold.
+    let uniform = 1.0 / scores.len() as f64;
+    let expected = (best - uniform) / (1.0 - uniform);
+    if (total - 1.0).abs() > TOLERANCE || (confidence - expected).abs() > TOLERANCE {
+        return Err(INVALID);
+    }
+    Ok((winner, best))
 }
 
 #[cfg(test)]

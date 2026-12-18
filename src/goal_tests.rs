@@ -17,6 +17,11 @@ struct Script {
     frozen: bool,
     window_reads: Cell<usize>,
     replace_after: Option<usize>,
+    pages: Vec<Frame>,
+    transition: Cell<Option<Frame>>,
+    choices: RefCell<Vec<(String, Vec<String>)>>,
+    choice: Option<usize>,
+    cancel_on_choice: bool,
 }
 
 impl Script {
@@ -33,7 +38,17 @@ impl Script {
             frozen: false,
             window_reads: Cell::new(0),
             replace_after: None,
+            pages: Vec::new(),
+            transition: Cell::new(None),
+            choices: RefCell::default(),
+            choice: None,
+            cancel_on_choice: false,
         }
+    }
+
+    fn with_pages(mut self, pages: Vec<Frame>) -> Self {
+        self.pages = pages;
+        self
     }
 
     fn run(&self) -> Result<String> {
@@ -60,7 +75,13 @@ impl Host for Script {
             reader.active = true;
             return Ok(vec![reader]);
         }
-        Ok(vec![window(1), window(2)])
+        let current = self
+            .pages
+            .get(self.actions.borrow().len())
+            .map_or_else(|| window(1), |p| p.window.clone());
+        let mut reader = window(2);
+        reader.active = !current.active;
+        Ok(vec![current, reader])
     }
     fn alive(&self) -> Result<()> {
         if self.cancelled.get() {
@@ -86,6 +107,19 @@ impl Host for Script {
         } else {
             self.actions.borrow().len()
         };
+        if n == 1
+            && let Some(intermediate) = self.transition.take()
+        {
+            return Ok(intermediate);
+        }
+        if !self.pages.is_empty() {
+            let page = &self.pages[n];
+            // The input window can lose focus before the refreshed app list arrives.
+            let mut frame = Frame::synthetic(window.clone(), page.text.clone());
+            frame.labels.clone_from(&page.labels);
+            frame.controls_incomplete = page.controls_incomplete;
+            return Ok(frame);
+        }
         let mut f = Frame::synthetic(window.clone(), format!("state {n} of {}", window.app));
         f.labels.insert(n, "AXButton Search".into());
         f.labels.insert(100, "AXButton Send".into());
@@ -114,7 +148,21 @@ impl Host for Script {
     fn shortcut(&self, _: commands::Action) -> Result<String> {
         panic!("unexpected shortcut")
     }
-    fn input(&self, _: &Frame, action: &Action) -> Result<()> {
+    fn choose_control(&self, target: &str, names: &[&str]) -> Option<usize> {
+        self.choices.borrow_mut().push((
+            target.to_owned(),
+            names.iter().map(|name| name.to_string()).collect(),
+        ));
+        if self.cancel_on_choice {
+            self.cancelled.set(true);
+        }
+        self.choice
+    }
+    fn input(&self, frame: &Frame, action: &Action) -> Result<()> {
+        if let Some(page) = self.pages.get(self.actions.borrow().len()) {
+            assert_eq!(frame.text, page.text);
+            assert_eq!(frame.labels, page.labels);
+        }
         self.actions.borrow_mut().push(action.clone());
         Ok(())
     }
@@ -341,4 +389,278 @@ fn closing_the_original_window_requires_reobservation_even_after_a_delay() {
         assert!(host.run().is_err());
         assert_eq!(host.actions.borrow().len(), 1);
     }
+}
+
+fn navigate(targets: &[&str]) -> Step {
+    Step::Navigate {
+        window: 0,
+        targets: targets.iter().map(|name| name.to_string()).collect(),
+    }
+}
+
+fn page(title: &str, controls: &[(usize, &str)]) -> Frame {
+    let mut elements = Vec::new();
+    let mut frame = Frame::synthetic(window(1), String::new());
+    for &(index, label) in controls {
+        let (role, name) = label.split_once(' ').unwrap();
+        elements.push(json!({"index":index, "role":role, "label":name}));
+        frame.labels.insert(index, label.into());
+    }
+    frame.text = json!({"title": title, "elements": elements}).to_string();
+    frame
+}
+
+#[test]
+fn one_navigation_plan_uses_fresh_handles_and_returns_only_for_the_answer() {
+    // The second target moves. Its original index now belongs to Send.
+    let host = Script::new(vec![navigate(&["Inbox", "Invoices"]), answer()]).with_pages(vec![
+        page("Mail", &[(12, "AXButton Inbox"), (8, "AXLink Invoices")]),
+        page("Inbox", &[(8, "AXButton Send"), (42, "AXLink Invoices")]),
+        page("Invoices", &[(90, "AXLink April 2026")]),
+    ]);
+    assert_eq!(host.run().unwrap(), "One result.");
+    assert_eq!(
+        *host.actions.borrow(),
+        [Action::Click { index: 12 }, Action::Click { index: 42 }]
+    );
+    assert!(host.reviews.borrow().is_empty());
+    assert!(host.choices.borrow().is_empty());
+    let plans = host.requests.borrow();
+    assert_eq!(plans.len(), 2);
+    assert!(plans[1].last().unwrap().contains("April 2026"));
+    assert!(
+        plans[1]
+            .iter()
+            .any(|s| s.contains("Clicked AXButton Inbox"))
+    );
+    assert!(
+        plans[1]
+            .iter()
+            .any(|s| s.contains("Clicked AXLink Invoices"))
+    );
+}
+
+fn invoice_options() -> Frame {
+    page(
+        "Inbox",
+        &[
+            (3, "AXButton Send"),
+            (4, "AXLink Delete invoices"),
+            (7, "AXTab Vendor invoices"),
+            (34, "AXLink Personal invoices"),
+        ],
+    )
+}
+
+#[test]
+fn nonliteral_navigation_maps_a_decision_slot_to_the_current_safe_control() {
+    let mut host = Script::new(vec![navigate(&["Inbox", "Open my invoices"]), answer()])
+        .with_pages(vec![
+            page("Mail", &[(12, "AXButton Inbox")]),
+            invoice_options(),
+            page("Personal invoices", &[]),
+        ]);
+    host.choice = Some(1);
+    host.run().unwrap();
+    assert_eq!(
+        *host.choices.borrow(),
+        [(
+            "Open my invoices".into(),
+            vec!["Vendor invoices".into(), "Personal invoices".into()]
+        )]
+    );
+    assert_eq!(
+        *host.actions.borrow(),
+        [Action::Click { index: 12 }, Action::Click { index: 34 }]
+    );
+    assert_eq!(host.requests.borrow().len(), 2);
+    assert!(host.reviews.borrow().is_empty());
+}
+
+#[test]
+fn ambiguous_navigation_returns_to_the_planner_without_clicking() {
+    for (target, screen, expected_choices) in [
+        (
+            "Invoices",
+            page("Mail", &[(8, "AXTab Invoices"), (11, "AXLink INVOICES")]),
+            0,
+        ),
+        ("Open my invoices", invoice_options(), 1),
+    ] {
+        let host = Script::new(vec![
+            navigate(&[target, "Inbox"]),
+            Step::Ask("Which one?".into()),
+        ])
+        .with_pages(vec![screen]);
+        assert_eq!(host.run().unwrap(), "Which one?");
+        assert!(host.actions.borrow().is_empty());
+        assert_eq!(host.choices.borrow().len(), expected_choices);
+        assert!(
+            host.requests.borrow()[1]
+                .iter()
+                .any(|s| s.contains("No click sent"))
+        );
+    }
+}
+
+#[test]
+fn navigation_preserves_sensitive_window_and_consequential_action_checks() {
+    let mut sensitive = invoice_options();
+    sensitive.window.bundle = "com.apple.Passwords".into();
+    let blocked = Script::new(vec![navigate(&["Open my invoices"])]).with_pages(vec![sensitive]);
+    assert_eq!(blocked.run(), Err("Use this sensitive window yourself."));
+    assert!(blocked.choices.borrow().is_empty());
+    assert!(blocked.actions.borrow().is_empty());
+
+    // A proposed route cannot approve Send. Even a direct follow-up requires review.
+    let mut host = Script::new(vec![navigate(&["Send"]), click(100)]);
+    host.deny = true;
+    assert_eq!(host.run(), Err("refused"));
+    assert_eq!(host.requests.borrow().len(), 2);
+    assert_eq!(host.reviews.borrow().len(), 1);
+    assert!(host.reviews.borrow()[0].contains("Send"));
+    assert!(host.choices.borrow().is_empty());
+    assert!(host.actions.borrow().is_empty());
+}
+
+#[test]
+fn wrong_destination_or_focus_loss_discards_the_remaining_route() {
+    for (title, active) in [("Outbox", true), ("Inbox", false)] {
+        let mut after = page(title, &[(34, "AXLink Personal invoices")]);
+        after.window.active = active;
+        let host = Script::new(vec![
+            navigate(&["Inbox", "Personal invoices"]),
+            Step::Ask("Continue?".into()),
+        ])
+        .with_pages(vec![page("Mail", &[(12, "AXButton Inbox")]), after]);
+        assert_eq!(host.run().unwrap(), "Continue?");
+        assert_eq!(*host.actions.borrow(), [Action::Click { index: 12 }]);
+        assert!(
+            host.requests.borrow()[1]
+                .iter()
+                .any(|s| s.contains("Destination unconfirmed"))
+        );
+    }
+}
+
+#[test]
+fn cancellation_during_a_navigation_decision_stops_before_the_next_click() {
+    let mut host = Script::new(vec![navigate(&["Inbox", "Open my invoices"])]).with_pages(vec![
+        page("Mail", &[(12, "AXButton Inbox")]),
+        invoice_options(),
+    ]);
+    host.choice = Some(1);
+    host.cancel_on_choice = true;
+    assert_eq!(host.run(), Err("stopped"));
+    assert_eq!(host.choices.borrow().len(), 1);
+    assert_eq!(*host.actions.borrow(), [Action::Click { index: 12 }]);
+    assert_eq!(host.requests.borrow().len(), 1);
+}
+
+#[test]
+fn an_unrelated_repaint_cannot_verify_the_last_navigation_click() {
+    let host = Script::new(vec![navigate(&["Inbox"]), answer()]).with_pages(vec![
+        page("Mail", &[(12, "AXButton Inbox")]),
+        page("Outbox", &[(12, "AXButton Inbox")]),
+    ]);
+    assert!(host.run().is_err());
+    assert_eq!(*host.actions.borrow(), [Action::Click { index: 12 }]);
+    assert_eq!(host.requests.borrow().len(), 2);
+}
+
+#[test]
+fn a_control_or_title_cannot_substitute_another_year() {
+    let mut host = Script::new(vec![]);
+    host.choice = Some(0);
+    let screen = page("Accounts", &[(7, "AXLink 2025 Balance")]);
+    assert_eq!(
+        route::select(&host, "Check balance", &screen, "2024 Balance"),
+        None
+    );
+    assert!(host.choices.borrow().is_empty());
+    assert!(!route::arrived(&screen, &page("2024 Balance", &[]), 7));
+    assert!(route::arrived(&screen, &page("2025 Balance", &[]), 7));
+    let chapter = page("Contents", &[(10, "AXLink 3.2.2. C-like")]);
+    assert!(route::arrived(
+        &chapter,
+        &page("C-like - Rust By Example", &[]),
+        10
+    ));
+}
+
+#[test]
+fn a_shortlist_must_not_hide_plausible_options_or_resolve_duplicates() {
+    let mut host = Script::new(vec![]);
+    host.choice = Some(0);
+    let duplicate = page(
+        "Accounts",
+        &[(8, "AXLink April invoices"), (9, "AXLink APRIL INVOICES")],
+    );
+    assert_eq!(
+        route::select(&host, "Show invoices", &duplicate, "Invoices"),
+        None
+    );
+    let many = page(
+        "Accounts",
+        &[
+            (1, "AXLink April invoices"),
+            (2, "AXLink May invoices"),
+            (3, "AXLink June invoices"),
+            (4, "AXLink July invoices"),
+            (5, "AXLink August invoices"),
+            (6, "AXLink September invoices"),
+            (7, "AXLink October invoices"),
+        ],
+    );
+    assert_eq!(
+        route::select(&host, "Show invoices", &many, "April invoices list"),
+        None
+    );
+    assert!(host.choices.borrow().is_empty());
+}
+
+#[test]
+fn route_waits_for_the_destination_and_uses_unique_numbered_headings() {
+    let host = Script::new(vec![navigate(&["Enums"]), answer()]).with_pages(vec![
+        page("Manual", &[(1, "AXLink 3.2. Enums")]),
+        page("Enums - Manual", &[]),
+    ]);
+    let book = page(
+        "Manual",
+        &[(1, "AXLink 3. Custom Types"), (2, "AXLink Custom Types")],
+    );
+    assert_eq!(
+        route::select(&host, "Find custom types", &book, "Custom Types"),
+        Some(2)
+    );
+    host.transition.set(Some(page("Loading", &[])));
+    host.run().unwrap();
+    assert!(host.choices.borrow().is_empty());
+    assert_eq!(host.actions.borrow().len(), 1);
+    let same = page(
+        "Manual",
+        &[(1, "AXLink 3.2. Enums"), (2, "AXLink 4.2. Enums")],
+    );
+    assert_eq!(route::select(&host, "Open Enums", &same, "Enums"), None);
+}
+
+#[test]
+fn missing_controls_or_changed_active_window_prevent_dispatch() {
+    let mut partial = invoice_options();
+    partial.controls_incomplete = true;
+    let host = Script::new(vec![
+        navigate(&["Vendor invoices"]),
+        Step::Ask("Which one?".into()),
+    ])
+    .with_pages(vec![partial]);
+    assert_eq!(host.run().unwrap(), "Which one?");
+    assert!(host.actions.borrow().is_empty());
+
+    let mut host =
+        Script::new(vec![navigate(&["Open my invoices"])]).with_pages(vec![invoice_options()]);
+    host.replace_after = Some(1);
+    host.choice = Some(1);
+    assert!(host.run().is_err());
+    assert!(host.actions.borrow().is_empty());
+    assert_eq!(host.choices.borrow().len(), 1);
 }

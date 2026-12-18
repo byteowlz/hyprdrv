@@ -27,10 +27,14 @@ use tokio::runtime::{Builder, Runtime};
 
 use crate::goal::Action;
 
+#[path = "ax_wake.rs"]
+mod ax_wake;
+
 type Result<T> = std::result::Result<T, &'static str>;
 const ACCESS: &str = "Allow hyprdrv in Privacy & Security → Accessibility, then reopen it.";
 const CAPTURE: &str = "A live window image is unavailable. Check Screen Recording permission.";
-const STALE: &str = "The target window or control changed. Stopped before sending input.";
+pub(crate) const STALE: &str =
+    "The target window or control changed. Stopped before sending input.";
 const SECURE: &str = "This window contains a protected field. Continue manually.";
 const READ: &str = "Cua could not read this window. Check Accessibility and try again.";
 const INPUT: &str = "Cua could not confirm delivery. Check the target window before retrying.";
@@ -150,6 +154,7 @@ pub(crate) struct Frame {
     pub text: String,
     pub image: Option<String>,
     pub labels: HashMap<usize, String>,
+    pub controls_incomplete: bool,
     pub focused: Option<String>,
     focus: Option<Focus>,
     title: String,
@@ -175,6 +180,7 @@ impl Frame {
             focus,
             text: String::new(),
             labels: HashMap::new(),
+            controls_incomplete: false,
             elements: HashMap::new(),
             image: None,
             size: None,
@@ -225,6 +231,7 @@ impl Frame {
         if state.degraded_reason.as_deref() == Some("screen_locked") {
             return Err(READ);
         }
+        self.controls_incomplete = state.truncated == Some(true) || state.degraded_reason.is_some();
         let mut truncated =
             state.truncated == Some(true) || state.observations_truncated == Some(true);
         let mut view = json!({
@@ -297,6 +304,7 @@ impl Frame {
             }
             let cost = row.to_string().len() + 1;
             if cost > remaining {
+                self.controls_incomplete |= clickable;
                 truncated = true;
                 continue;
             }
@@ -336,6 +344,7 @@ pub(crate) struct Driver {
     sdk: Arc<CuaDriver>,
     cancelled: Arc<AtomicBool>,
     latest: Cell<u64>,
+    wake: Cell<Option<ax_wake::Watch>>,
 }
 
 impl Driver {
@@ -367,6 +376,7 @@ impl Driver {
             sdk,
             cancelled,
             latest: Cell::new(0),
+            wake: Cell::new(None),
         })
     }
 
@@ -379,6 +389,9 @@ impl Driver {
     }
 
     pub(crate) fn windows(&self) -> Result<Vec<Window>> {
+        // Listing targets ends this input's verification phase. Disarm
+        // before any further planning, review or window handoff.
+        self.wake.set(None);
         self.alive()?;
         let mut rows = self
             .runtime
@@ -424,7 +437,19 @@ impl Driver {
         Ok(windows)
     }
 
+    /// True means this interval was handled here. Only a fresh observation
+    /// can establish whether the target actually changed.
+    pub(crate) fn wait_for_change(&self, millis: u64) -> bool {
+        if self.cancelled.load(Ordering::Acquire) {
+            self.wake.set(None);
+            return true;
+        }
+        ax_wake::wait_once(&self.wake, |watch| watch.wait(millis))
+    }
+
     pub(crate) fn observe(&self, window: &Window, vision: bool) -> Result<Frame> {
+        self.wake
+            .set(self.wake.take().filter(|w| w.matches(window)));
         self.alive()?;
         self.latest.set(0);
         let permissions = current_mac_os_permission_status();
@@ -490,6 +515,7 @@ impl Driver {
     }
 
     pub(crate) fn act(&self, frame: &Frame, action: &Action) -> Result<()> {
+        self.wake.set(None);
         self.alive()?;
         if frame.revision == 0
             || self.latest.replace(0) != frame.revision
@@ -594,6 +620,10 @@ impl Driver {
         };
         let json = background(frame, args)?;
         self.alive()?;
+        // Arm after preflight and before dispatch, so notifications that
+        // arrive during delivery are queued for the first verification.
+        let wake = ax_wake::Watch::arm(&frame.window);
+        self.alive()?;
         let reply = self
             .runtime
             .block_on(self.sdk.call_tool(tool.to_owned(), json))
@@ -620,6 +650,7 @@ impl Driver {
         {
             return Err(INPUT);
         }
+        self.wake.set(wake);
         Ok(())
     }
 }
@@ -650,6 +681,7 @@ fn background(frame: &Frame, mut args: Value) -> Result<String> {
 
 impl Drop for Driver {
     fn drop(&mut self) {
+        self.wake.set(None);
         let _ = self.runtime.block_on(self.sdk.shutdown());
     }
 }
@@ -839,6 +871,17 @@ mod tests {
     }
 
     #[test]
+    fn omitted_controls_prevent_navigation_but_omitted_prose_does_not() {
+        for field in ["truncated", "observations_truncated"] {
+            let mut f = frame();
+            let mut view = controls("token");
+            view[field] = json!(true);
+            f.project(decode(&view.to_string()).unwrap()).unwrap();
+            assert_eq!(f.controls_incomplete, field == "truncated");
+        }
+    }
+
+    #[test]
     fn utf8_projection_budget_never_leaves_an_unadvertised_handle() {
         let mut f = frame();
         let rows: Vec<_> = (0..100)
@@ -851,6 +894,7 @@ mod tests {
             .collect();
         let state = json!({"pid":7,"window_id":21,"elements":rows});
         f.project(decode(&state.to_string()).unwrap()).unwrap();
+        assert!(f.controls_incomplete);
         assert!(f.text.len() <= MAX_TEXT);
         let view: Value = serde_json::from_str(&f.text).unwrap();
         assert_eq!(view["truncated"], true);

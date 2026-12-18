@@ -1,5 +1,6 @@
 //! A goal owns all of its observations, app grants and progress. One proposal
 //! consumes one frame. A receipt is evidence for the next turn, never a macro.
+use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
@@ -13,6 +14,8 @@ use crate::timing::Timing;
 
 #[path = "policy.rs"]
 mod policy;
+#[path = "route.rs"]
+pub(crate) mod route;
 pub(crate) use policy::plain;
 #[cfg(test)]
 #[path = "goal_tests.rs"]
@@ -64,6 +67,12 @@ pub(crate) trait Host {
     fn input(&self, frame: &Frame, action: &Action) -> Result<()>;
     fn launch(&self, name: &str) -> Result<String>;
     fn shortcut(&self, shortcut: commands::Action) -> Result<String>;
+    fn choose_control(&self, _target: &str, _names: &[&str]) -> Option<usize> {
+        None
+    }
+    fn wait_for_change(&self, millis: u64) {
+        self.wait(millis);
+    }
     fn rerank(&self) -> bool {
         false
     }
@@ -115,18 +124,27 @@ fn refresh(
     windows: &mut Vec<Window>,
     check: impl Fn() -> Result<()>,
     delays: &[u64],
+    destination: Option<usize>,
 ) -> Result<Option<Frame>> {
     let mut latest = None;
     for &delay in delays {
-        host.wait(delay);
+        host.wait_for_change(delay);
         check()?;
         match host.observe(&current.window, current.image.is_some()) {
             Ok(observed) => {
-                let changed = observed.changed_from(current);
+                // Focus may move before a new title or selection arrives.
+                let changed = destination.map_or_else(
+                    || observed.changed_from(current),
+                    |index| route::arrived(current, &observed, index),
+                );
                 latest = Some(observed);
                 if changed {
                     break;
                 }
+            }
+            Err(crate::cua::STALE) if destination.is_some() => {
+                latest = None;
+                continue;
             }
             Err(_) => {
                 latest = None;
@@ -219,33 +237,76 @@ pub(crate) fn execute(host: &impl Host, goal: &str, initial: Option<String>) -> 
     let mut idle = 0;
     let mut last_input: Option<(Frame, Action)> = None;
     let mut last_launch = None;
+    let mut path = VecDeque::<String>::new();
+    let mut interrupted = false;
     let mut pending = false;
     let mut handoff = false;
     for turn in 1..=MAX_TURNS {
         check()?;
-        host.status(&format!("Planning · Step {turn} of {MAX_TURNS}"))?;
-        let items = evidence(
-            goal,
-            &windows,
-            frame.as_ref(),
-            &receipts,
-            prior.as_deref(),
-            host.rerank(),
-        );
-        check()?;
-        let proposal = host.plan(
-            goal,
-            &items,
-            frame.as_ref().and_then(|f| f.image.as_deref()),
-        )?;
-        time.mark("planner");
+        let mut selected = None;
+        if let Some(target) = path.pop_front() {
+            host.status(&format!("Finding {target}…"))?;
+            if let Some(f) = &frame
+                && windows.iter().any(|w| same(w, &f.window) && w.active)
+                && let Some(index) = route::select(host, goal, f, &target)
+            {
+                selected = Some(index);
+            } else {
+                path.clear();
+                interrupted = true;
+                verified = false;
+                receipts.push("Route interrupted. No reliable unique control. No click sent. Inspect the current window before continuing.".into());
+            }
+            time.mark("control_selection");
+            check()?;
+        }
+        let proposal = if let Some(index) = selected {
+            Step::Input(Action::Click { index })
+        } else {
+            host.status(&format!("Planning · Step {turn} of {MAX_TURNS}"))?;
+            let items = evidence(
+                goal,
+                &windows,
+                frame.as_ref(),
+                &receipts,
+                prior.as_deref(),
+                host.rerank(),
+            );
+            check()?;
+            time.mark("prepare");
+            let proposal = host.plan(
+                goal,
+                &items,
+                frame.as_ref().and_then(|f| f.image.as_deref()),
+            )?;
+            time.mark("planner");
+            proposal
+        };
         check()?;
         if (pending || handoff)
-            && matches!(proposal, Step::Input(_) | Step::Act(_) | Step::Launch(_))
+            && matches!(
+                proposal,
+                Step::Input(_) | Step::Act(_) | Step::Launch(_) | Step::Navigate { .. }
+            )
         {
             return Err(NO_PROGRESS);
         }
+        // A route always starts at the same consent and observation boundary
+        // as a one-off read. It never contains executable input or a token.
+        let proposal = if let Step::Navigate { window, targets } = proposal {
+            if interrupted && targets.len() != 1 {
+                return Err("Navigation stalled. Try a more specific target.");
+            }
+            path = targets.into();
+            Step::Observe {
+                window,
+                vision: false,
+            }
+        } else {
+            proposal
+        };
         let receipt = match proposal {
+            Step::Navigate { .. } => return Err(NO_PROGRESS),
             Step::Ask(text) => return Ok(text),
             Step::Answer(text) if verified => return Ok(text),
             Step::Answer(_) => return Err("The planner couldn’t verify the result on your Mac."),
@@ -269,7 +330,7 @@ pub(crate) fn execute(host: &impl Host, goal: &str, initial: Option<String>) -> 
                         "window text"
                     };
                     host.review(format!(
-                        "Use {} and share its {what} with the planner for this goal?",
+                        "Use {} and share its {what} with the planner and navigation labels with the decision model for this goal?",
                         target.app
                     ))?;
                     check()?;
@@ -313,7 +374,7 @@ pub(crate) fn execute(host: &impl Host, goal: &str, initial: Option<String>) -> 
             }
             Step::Wait => {
                 let previous = frame.take().ok_or(NO_FRAME)?;
-                if let Some(next) = refresh(host, &previous, &mut windows, check, &[450])? {
+                if let Some(next) = refresh(host, &previous, &mut windows, check, &[450], None)? {
                     if !next.changed_from(&previous) {
                         idle += 1;
                     } else {
@@ -351,15 +412,48 @@ pub(crate) fn execute(host: &impl Host, goal: &str, initial: Option<String>) -> 
                 check()?;
                 host.status(&format!("{} · {description}", current.window.app))?;
                 check()?;
+                // A classifier call may have taken long enough for the user
+                // to change windows. A stale active flag cannot grant a hop.
+                if selected.is_some()
+                    && !app_list(host)?
+                        .iter()
+                        .any(|w| w.active && same(w, &current.window))
+                {
+                    return Err("The active window changed. Navigation stopped.");
+                }
+                check()?;
                 host.input(&current, &action)?;
                 time.mark("input");
-                let next = refresh(host, &current, &mut windows, check, &[65, 180, 360])?;
+                let next = refresh(
+                    host,
+                    &current,
+                    &mut windows,
+                    check,
+                    &[65, 180, 360],
+                    selected,
+                )?;
                 handoff = next.is_none();
                 verified = next.as_ref().is_some_and(|f| f.changed_from(&current));
                 pending = !verified && !handoff;
+                let mut interrupted_here = false;
+                if let Some(index) = selected {
+                    let arrived = next
+                        .as_ref()
+                        .is_some_and(|new| route::arrived(&current, new, index))
+                        && windows.iter().any(|w| same(w, &current.window) && w.active);
+                    if !arrived {
+                        path.clear();
+                        interrupted = true;
+                        verified = false;
+                        pending = !handoff;
+                        interrupted_here = true;
+                    }
+                }
                 let result = if handoff {
                     prior = Some(current.text.clone());
                     HANDOFF
+                } else if interrupted_here {
+                    "Route interrupted. Destination unconfirmed. Verify from the latest evidence, never repeat the click."
                 } else if verified {
                     idle = 0;
                     "Window changed. Check the latest evidence for the intended effect."
