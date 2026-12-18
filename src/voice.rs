@@ -7,6 +7,8 @@ use std::time::{Duration, Instant};
 
 use objc2_av_foundation::{AVAuthorizationStatus as Access, AVCaptureDevice, AVMediaTypeAudio};
 
+#[path = "bench_voice.rs"]
+pub(crate) mod bench;
 #[path = "ears.rs"]
 mod ears;
 #[path = "mic.rs"]
@@ -18,8 +20,12 @@ const DENIED: &str =
     "Allow microphone access in System Settings → Privacy & Security → Microphone.";
 
 pub fn check() -> Result<(), String> {
-    ears::Session::connect()?;
-    println!("eaRS is ready on 127.0.0.1:8765. No microphone opened.");
+    let options = ears::Options::load()?;
+    ears::Session::connect(options)?;
+    println!(
+        "eaRS is ready on 127.0.0.1:{}. No microphone opened.",
+        options.port
+    );
     Ok(())
 }
 
@@ -52,34 +58,58 @@ pub enum Update {
 }
 
 pub struct Recording {
+    worker: Option<thread::Thread>,
     stop: Sender<Instant>,
     pub updates: Receiver<Update>,
 }
 
 impl Recording {
-    pub fn start() -> Result<Self, &'static str> {
+    pub fn start(wake: Option<rune::Waker>) -> Result<Self, &'static str> {
         permission()?;
         let (stop, signal) = mpsc::channel();
         let (tx, updates) = mpsc::channel();
-        thread::Builder::new()
+        let worker = thread::Builder::new()
             .name("eaRS transcription".into())
             .spawn(move || {
-                let result = record(&signal, &tx);
-                let _ = tx.send(Update::Done(result));
+                let emit = |event| {
+                    let notify = !matches!(event, Update::Meter(_));
+                    tx.send(event).map_err(|_| CANCELLED)?;
+                    if notify && let Some(wake) = &wake {
+                        wake();
+                    }
+                    Ok(())
+                };
+                let result = record(&signal, &emit);
+                let _ = emit(Update::Done(result));
             })
             .map_err(|_| "Could not start the audio worker")?;
-        Ok(Self { stop, updates })
+        Ok(Self {
+            worker: Some(worker.thread().clone()),
+            stop,
+            updates,
+        })
     }
 
     pub fn finish(&self) {
         let _ = self.stop.send(Instant::now());
+        if let Some(worker) = &self.worker {
+            worker.unpark();
+        }
     }
 
     #[cfg(test)]
     pub fn synthetic() -> (Self, Receiver<Instant>, Sender<Update>) {
         let (stop, signal) = mpsc::channel();
         let (tx, updates) = mpsc::channel();
-        (Self { stop, updates }, signal, tx)
+        (
+            Self {
+                worker: None,
+                stop,
+                updates,
+            },
+            signal,
+            tx,
+        )
     }
 }
 
@@ -112,7 +142,40 @@ fn cancelled(signal: &Receiver<Instant>) -> bool {
     !matches!(signal.try_recv(), Err(TryRecvError::Empty))
 }
 
-fn record(signal: &Receiver<Instant>, tx: &Sender<Update>) -> Result<String, &'static str> {
+fn listen(
+    input: &mic::Input,
+    session: &mut ears::Session,
+    signal: &Receiver<Instant>,
+    mut update: impl FnMut(Update) -> Result<(), &'static str>,
+) -> Result<(Instant, Option<mic::TimedPacket>), &'static str> {
+    let mut last_sent = Instant::now();
+    let deadline = last_sent + Duration::from_secs(LIMIT);
+    update(Update::Listening)?;
+    loop {
+        let pending = input.read()?;
+        if let Some(at) = cutoff(signal, deadline, last_sent)? {
+            return Ok((at, pending));
+        }
+        if let Some((at, pcm)) = pending {
+            session.send(&pcm)?;
+            last_sent = at;
+            let power = pcm.iter().map(|x| x * x).sum::<f32>() / pcm.len() as f32;
+            update(Update::Meter(power.sqrt()))?;
+        } else {
+            // Full packets and key-up wake this worker. The fallback handles
+            // cancellation, lost devices and a server-only preview.
+            thread::park_timeout(Duration::from_millis(20));
+        }
+        if let Some(text) = session.poll()? {
+            update(Update::Preview(text))?;
+        }
+    }
+}
+
+fn record(
+    signal: &Receiver<Instant>,
+    emit: &impl Fn(Update) -> Result<(), &'static str>,
+) -> Result<String, &'static str> {
     // Do not race a previous capture still winding down after a focus change.
     static DEVICE: Mutex<()> = Mutex::new(());
     let guard = DEVICE
@@ -122,7 +185,7 @@ fn record(signal: &Receiver<Instant>, tx: &Sender<Update>) -> Result<String, &'s
         return Err(CANCELLED);
     }
     let mut timing = crate::timing::Timing::new();
-    let mut session = ears::Session::connect()?;
+    let mut session = ears::Session::connect(ears::Options::load()?)?;
     timing.mark("ears_connect");
     if release(signal)?.is_some() {
         return Err("Hold Space until the microphone is ready.");
@@ -132,39 +195,27 @@ fn record(signal: &Receiver<Instant>, tx: &Sender<Update>) -> Result<String, &'s
     if release(signal)?.is_some() {
         return Err(CANCELLED);
     }
-    let mut last_sent = Instant::now();
-    let deadline = last_sent + Duration::from_secs(LIMIT);
-    tx.send(Update::Listening).map_err(|_| CANCELLED)?;
-    let tail = loop {
-        let pending = input.read()?;
-        if let Some(at) = cutoff(signal, deadline, last_sent)? {
-            break input.finish(at, pending)?;
-        }
-        if let Some((at, pcm)) = pending {
-            session.send(&pcm)?;
-            last_sent = at;
-            let power = pcm.iter().map(|x| x * x).sum::<f32>() / pcm.len() as f32;
-            tx.send(Update::Meter(power.sqrt()))
-                .map_err(|_| CANCELLED)?;
-        } else {
-            thread::sleep(Duration::from_millis(3));
-        }
-        if let Some(text) = session.poll()? {
-            tx.send(Update::Preview(text)).map_err(|_| CANCELLED)?;
-        }
-    };
+    let (at, pending) = listen(&input.input, &mut session, signal, emit)?;
+    let tail = input.finish(at, pending)?;
     timing.mark("capture");
-    drop(guard);
-    tx.send(Update::Finishing).map_err(|_| CANCELLED)?;
+    emit(Update::Finishing)?;
     for packet in tail {
         if cancelled(signal) {
             return Err(CANCELLED);
         }
         session.send(&packet)?;
     }
-    let result = session.finish(|| cancelled(signal));
+    // The stream is paused and its queue is sealed. Let eaRS decode
+    // while CoreAudio tears down the device.
+    let result = session.finish(
+        || cancelled(signal),
+        || {
+            drop(input);
+            drop(guard);
+        },
+    );
     timing.mark("ears_finalize");
-    result
+    result.map(|r| r.text)
 }
 
 #[cfg(test)]

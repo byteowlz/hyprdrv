@@ -24,6 +24,10 @@ app: build
 talk:
     cargo run --locked -- talk
 
+# Keep a dedicated streaming English eaRS engine warm while Talk is open.
+talk-fast $model=env("HYPRDRV_MOONSHINE_MODEL", "../moonshine/test-assets/tiny-streaming-en"): build
+    bash scripts/voice-fast.sh "$model" "${CARGO_TARGET_DIR:-target}/debug/hyprdrv" talk
+
 speech-check:
     cargo run --locked -- talk --check
 

@@ -1,5 +1,6 @@
 //! One explicit hold per connection. Only eaRS receives PCM. Dropping the
 //! socket cancels the session without requesting a transcript or a retry.
+use std::env;
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, TcpStream};
 use std::time::{Duration, Instant};
@@ -10,7 +11,7 @@ use tungstenite::{
 };
 
 type Result<T> = std::result::Result<T, &'static str>;
-const UNAVAILABLE: &str = "Check that eaRS is running on 127.0.0.1:8765";
+const UNAVAILABLE: &str = "Check the local eaRS server and HYPRDRV_EARS_PORT";
 const INVALID: &str = "Unexpected eaRS response";
 const LOST: &str = "Lost connection to eaRS";
 const CANCELLED: &str = "Cancelled";
@@ -45,17 +46,50 @@ impl Write for Socket {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct Options {
+    pub(super) port: u16,
+    pub(super) pad_ms: u16,
+}
+
+impl Options {
+    pub(super) fn load() -> Result<Self> {
+        fn number(name: &str, default: u16) -> Result<u16> {
+            match env::var(name) {
+                Err(env::VarError::NotPresent) => Ok(default),
+                Ok(s) if s.bytes().all(|b| b.is_ascii_digit()) => {
+                    s.parse().map_err(|_| "Invalid eaRS setting")
+                }
+                _ => Err("Invalid eaRS setting"),
+            }
+        }
+        let port = number("HYPRDRV_EARS_PORT", 8765)?;
+        let pad_ms = number("HYPRDRV_EARS_PAD_MS", 0)?;
+        if port == 0 || pad_ms > 240 {
+            return Err("Use eaRS port 1–65535 and padding 0–240 ms");
+        }
+        Ok(Self { port, pad_ms })
+    }
+}
+
+pub(super) struct Final {
+    pub(super) text: String,
+    pub(super) final_at: Instant,
+    pub(super) ack_at: Instant,
+}
+
 pub(super) struct Session {
+    pad_ms: u16,
     socket: WebSocket<Socket>,
     transcript: Transcript,
     samples: usize,
 }
 
 impl Session {
-    pub(super) fn connect() -> Result<Self> {
+    pub(super) fn connect(options: Options) -> Result<Self> {
         let timeout = Duration::from_secs(2);
         let deadline = Instant::now() + timeout;
-        let tcp = TcpStream::connect_timeout(&(Ipv4Addr::LOCALHOST, 8765).into(), timeout)
+        let tcp = TcpStream::connect_timeout(&(Ipv4Addr::LOCALHOST, options.port).into(), timeout)
             .map_err(|_| UNAVAILABLE)?;
         tcp.set_write_timeout(Some(Duration::from_millis(150)))
             .map_err(|_| UNAVAILABLE)?;
@@ -65,7 +99,7 @@ impl Session {
             .max_frame_size(Some(128 * 1024));
         // Explicit TCP peer and handshake. No DNS, proxies or redirects.
         let (mut socket, _) = client_with_config(
-            "ws://127.0.0.1:8765/",
+            format!("ws://127.0.0.1:{}/", options.port),
             Socket { tcp, deadline },
             Some(config),
         )
@@ -78,6 +112,7 @@ impl Session {
             socket,
             transcript: Transcript::default(),
             samples: 0,
+            pad_ms: options.pad_ms,
         };
         while Instant::now() < deadline {
             let Some(frame) = session.read(deadline)? else {
@@ -132,6 +167,23 @@ impl Session {
     }
 
     pub(super) fn poll(&mut self) -> Result<Option<String>> {
+        // A preview must not block a release or the next packet. Restore
+        // bounded blocking I/O before any audio write or terminal read.
+        self.socket
+            .get_mut()
+            .tcp
+            .set_nonblocking(true)
+            .map_err(|_| LOST)?;
+        let result = self.previews();
+        self.socket
+            .get_mut()
+            .tcp
+            .set_nonblocking(false)
+            .map_err(|_| LOST)?;
+        result
+    }
+
+    fn previews(&mut self) -> Result<Option<String>> {
         let deadline = Instant::now() + Duration::from_millis(2);
         let mut latest = None;
         while Instant::now() < deadline {
@@ -145,18 +197,32 @@ impl Session {
         Ok(latest)
     }
 
-    pub(super) fn finish(&mut self, cancelled: impl Fn() -> bool) -> Result<String> {
+    pub(super) fn finish(
+        mut self,
+        cancelled: impl Fn() -> bool,
+        after_drain: impl FnOnce(),
+    ) -> Result<Final> {
         if cancelled() {
             return Err(CANCELLED);
         }
         if self.samples == 0 {
             return Err("No microphone input");
         }
+        // Some streaming decoders need right context at abrupt cutoffs.
+        // Never wait or read from the microphone beyond the release time.
+        if self.pad_ms != 0 {
+            self.send(&vec![0.; usize::from(self.pad_ms) * 24])?;
+            if cancelled() {
+                return Err(CANCELLED);
+            }
+        }
         // Exactly one drain per connection, so its connection-local ID is 1.
         self.socket
             .send(Message::text(r#"{"type":"drain","request_id":1}"#))
             .map_err(|_| LOST)?;
         let deadline = Instant::now() + Duration::from_secs(10);
+        after_drain();
+        let mut final_at = None;
         while Instant::now() < deadline {
             if cancelled() {
                 return Err(CANCELLED);
@@ -166,12 +232,23 @@ impl Session {
             else {
                 continue;
             };
+            let at = Instant::now();
+            if at >= deadline {
+                break;
+            }
             if let Some(text) = self.transcript.accept(&frame, true)? {
                 return if cancelled() {
                     Err(CANCELLED)
                 } else {
-                    Ok(text)
+                    Ok(Final {
+                        text,
+                        final_at: final_at.ok_or(INVALID)?,
+                        ack_at: at,
+                    })
                 };
+            }
+            if self.transcript.terminal.is_some() {
+                final_at = Some(at);
             }
         }
         Err("eaRS timed out finishing the transcript")
@@ -246,6 +323,88 @@ impl Transcript {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    fn peer(
+        pad_ms: u16,
+        check: impl FnOnce(WebSocket<TcpStream>) + Send + 'static,
+    ) -> (Session, std::thread::JoinHandle<()>) {
+        let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut ws = tungstenite::accept(stream).unwrap();
+            assert_eq!(ws.read().unwrap(), Message::text(r#"{"type":"getstatus"}"#));
+            ws.send(Message::text(
+                r#"{"type":"capabilities","features":["dictation-drain/1"]}"#,
+            ))
+            .unwrap();
+            check(ws);
+        });
+        (Session::connect(Options { port, pad_ms }).unwrap(), handle)
+    }
+
+    #[test]
+    fn padding_precedes_the_single_drain() {
+        for pad_ms in [0, 120, 240] {
+            let (mut session, server) = peer(pad_ms, move |mut ws| {
+                assert_eq!(
+                    ws.read().unwrap(),
+                    Message::binary(0.5_f32.to_le_bytes().to_vec())
+                );
+                let mut bytes = usize::from(pad_ms) * 24 * 4;
+                while bytes > 0 {
+                    let chunk = bytes.min(2400 * 4);
+                    assert_eq!(ws.read().unwrap(), Message::binary(vec![0; chunk]));
+                    bytes -= chunk;
+                }
+                assert_eq!(
+                    ws.read().unwrap(),
+                    Message::text(r#"{"type":"drain","request_id":1}"#)
+                );
+                ws.send(Message::text(r#"{"type":"final","text":"Go back"}"#))
+                    .unwrap();
+                ws.send(Message::text(r#"{"type":"drained","request_id":1}"#))
+                    .unwrap();
+                assert!(ws.read().is_err());
+            });
+            assert!(session.poll().unwrap().is_none());
+            session.send(&[0.5]).unwrap();
+            let result = session.finish(|| false, || {}).unwrap();
+            assert_eq!(result.text, "Go back");
+            assert!(result.ack_at >= result.final_at);
+            server.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn no_audio_or_cancellation_sends_no_padding_or_drain() {
+        for cancelled in [false, true] {
+            let (mut session, server) = peer(120, move |mut ws| {
+                if cancelled {
+                    assert!(ws.read().unwrap().is_binary());
+                }
+                assert!(ws.read().is_err());
+            });
+            if cancelled {
+                session.send(&[0.5]).unwrap();
+            }
+            let reason = session
+                .finish(|| cancelled, || panic!("unexpected drain"))
+                .err();
+            assert_eq!(
+                reason,
+                Some(if cancelled {
+                    CANCELLED
+                } else {
+                    "No microphone input"
+                })
+            );
+            server.join().unwrap();
+        }
+    }
 
     #[test]
     fn revisable_preview_and_ordered_cumulative_final() {

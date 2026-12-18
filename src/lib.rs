@@ -51,6 +51,7 @@ const HELP: &str = "hyprdrv   Ask a desktop assistant
   hyprdrv agent                     Serve a Pi session over stdin/stdout with native review
   hyprdrv check-desktop             Check Cua and Mac permissions without reading a window
   hyprdrv check-models              Test configured inference routes without taking action
+  hyprdrv bench-voice WAV [--show-text]  Time eaRS on a file without submitting a goal
   hyprdrv bench-start               Open Calculator and time foreground activation
   hyprdrv bench-start --schedule    Time local routing only, without opening or reading a calendar
   hyprdrv talk --check              Check eaRS without opening the microphone
@@ -95,6 +96,17 @@ pub fn run(services: Services) -> Result<(), String> {
         }
         #[cfg(target_os = "macos")]
         Some("check-models") if args.next().is_none() => gateway::check(),
+        #[cfg(target_os = "macos")]
+        Some("bench-voice") => {
+            const USAGE: &str = "Usage: hyprdrv bench-voice WAV [--show-text]";
+            let path = args.next().ok_or(USAGE)?;
+            let show_text = match args.next().as_deref() {
+                None => false,
+                Some("--show-text") if args.next().is_none() => true,
+                _ => return Err(USAGE.into()),
+            };
+            voice::bench::run(&path, show_text)
+        }
         #[cfg(target_os = "macos")]
         Some("bench-start") => match args.next().as_deref() {
             None => driver::bench_start::calculator(services),

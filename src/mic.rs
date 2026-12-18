@@ -5,6 +5,7 @@ use std::cell::Cell;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
@@ -15,21 +16,17 @@ const SAMPLES: usize = RATE as usize / 50;
 const QUEUE: usize = 12; // 240 ms
 const STALL: Duration = Duration::from_secs(2);
 const INTERRUPTED: &str = "Microphone interrupted or overloaded";
-type Packet = [f32; SAMPLES];
-type TimedPacket = (Instant, Packet);
+pub(super) type Packet = [f32; SAMPLES];
+pub(super) type TimedPacket = (Instant, Packet);
 
 pub(super) struct Mic {
     stream: Stream,
-    input: Input,
+    pub(super) input: Input,
 }
 
 impl Mic {
-    pub(super) fn read(&self) -> Result<Option<TimedPacket>, &'static str> {
-        self.input.read()
-    }
-
     pub(super) fn finish(
-        self,
+        &self,
         released: Instant,
         pending: Option<TimedPacket>,
     ) -> Result<Vec<Packet>, &'static str> {
@@ -89,7 +86,7 @@ where
     Ok(Mic { stream, input })
 }
 
-struct Input {
+pub(super) struct Input {
     packets: Receiver<TimedPacket>,
     failed: Arc<AtomicBool>,
     last: Cell<Instant>,
@@ -98,7 +95,7 @@ struct Input {
 impl Input {
     // Faults invalidate even packets queued before the fault. The worker must
     // drop this press rather than resume a transcript across missing audio.
-    fn read(&self) -> Result<Option<TimedPacket>, &'static str> {
+    pub(super) fn read(&self) -> Result<Option<TimedPacket>, &'static str> {
         let packet = match self.packets.try_recv() {
             Ok(packet) => Some(packet),
             Err(TryRecvError::Empty) => None,
@@ -118,7 +115,7 @@ impl Input {
         Ok(packet)
     }
 
-    fn tail(
+    pub(super) fn tail(
         &self,
         released: Instant,
         pending: Option<TimedPacket>,
@@ -140,7 +137,8 @@ impl Input {
     }
 }
 
-struct Encoder {
+pub(super) struct Encoder {
+    reader: thread::Thread,
     packets: SyncSender<TimedPacket>,
     failed: Arc<AtomicBool>,
     channels: usize,
@@ -152,10 +150,11 @@ struct Encoder {
     used: usize,
 }
 
-fn pipeline(rate: u32, channels: usize) -> (Encoder, Input) {
+pub(super) fn pipeline(rate: u32, channels: usize) -> (Encoder, Input) {
     let (tx, rx) = mpsc::sync_channel(QUEUE);
     let failed = Arc::new(AtomicBool::new(false));
     let encoder = Encoder {
+        reader: thread::current(),
         packets: tx,
         failed: failed.clone(),
         channels,
@@ -184,11 +183,15 @@ impl Drop for Encoder {
 }
 
 impl Encoder {
-    fn push<T: Sample>(&mut self, data: &[T])
+    pub(super) fn failed(&self) -> bool {
+        self.failed.load(Ordering::Acquire)
+    }
+
+    pub(super) fn push<T: Sample>(&mut self, data: &[T])
     where
         f32: FromSample<T>,
     {
-        if self.failed.load(Ordering::Acquire) {
+        if self.failed() {
             return;
         }
         if !data.len().is_multiple_of(self.channels) {
@@ -227,6 +230,7 @@ impl Encoder {
                         self.failed.store(true, Ordering::Release);
                         return;
                     }
+                    self.reader.unpark();
                     self.used = 0;
                 }
             }

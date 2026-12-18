@@ -254,7 +254,7 @@ impl Panel {
         // A new push-to-talk gesture cancels the previous goal immediately,
         // even if microphone setup or the replacement's final drain fails.
         self.clear();
-        let open = Recording::start;
+        let open = || Recording::start(self.wake.clone());
         #[cfg(test)]
         let open = || {
             if self.submitted.is_some() {

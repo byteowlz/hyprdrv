@@ -373,6 +373,53 @@ transcript goes through the same command router as typed goals. This may
 send the text to configured model providers. Partial text stays in the
 overlay. A completed voice command can run a shortcut immediately.
 
+### Faster English voice input
+
+On a Mac with a Moonshine-enabled `ears-server` on PATH and a local **Tiny
+Streaming English** model bundle, quit any running hyprdrv and run
+
+```sh
+just talk-fast /path/to/tiny-streaming-en
+```
+
+Hold Space as usual. The launcher checks its own loopback listener on
+port 18767, keeps the model warm until hyprdrv exits and leaves your
+usual dictation server alone. It uses isolated server state and requests
+no downloads. The model path defaults to `HYPRDRV_MOONSHINE_MODEL`, then
+`../moonshine/test-assets/tiny-streaming-en`. Use a trusted directory.
+This small English model can add or miss words, especially at abrupt
+endings. Try your own phrases before relying on it for desktop commands.
+Use `just talk` for the regular server and other languages.
+
+`HYPRDRV_EARS_PORT` selects a local port (1–65535). Audio always goes to
+127.0.0.1. `HYPRDRV_EARS_PAD_MS` appends 0–240 ms of digital silence in a
+burst before the final drain. The regular default is 0, the English
+launcher uses 120. No microphone audio after release is included.
+The app still waits for the final transcript and matching acknowledgement.
+
+### Measure recognition without running a goal
+
+```sh
+just build
+target/debug/hyprdrv bench-voice command.wav
+bash scripts/voice-fast.sh /path/to/tiny-streaming-en target/debug/hyprdrv bench-voice command.wav --show-text
+```
+
+Use a 20 ms to under 25 s mono PCM16 WAV at 8–192 kHz, for example an
+offline spqx recording. Replay runs at real speed through the same
+resampler, packet queue, cutoff and eaRS protocol as Talk. Only complete
+20 ms packets up to EOF are eligible. It never opens the mic, calls a
+planner or submits a goal. To include the transcript and any matching
+local shortcut ID in JSON, add `--show-text`.
+
+Compare `release_to_ack_ms` across identical clips on warm servers.
+`first_preview_ms` starts with playback and can be null.
+`release_to_tail_ms`, `release_to_final_ms` and `release_to_ack_ms`
+start at simulated release. The last includes sending queued audio,
+decoding and the ordered acknowledgement. Model startup, microphone
+hardware, UI scheduling and action execution are outside this interval.
+Count failed or empty transcripts as misses when comparing accuracy.
+
 ## Keyboard guide
 
 Run `just guide` separately with the assistant closed. Focus the window you
