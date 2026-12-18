@@ -2357,6 +2357,7 @@ dependencies = [
  "platform-macos",
  "reqwest",
  "rune",
+ "screencapturekit",
  "serde",
  "serde_json",
  "tokio",

@@ -232,8 +232,11 @@ impl goal::Host for Desktop<'_> {
             .await_reply(Some(current), &rx, || self.alive())?
             .flatten())
     }
-    fn wait_for_change(&self, millis: u64) {
-        if !self.desktop.wait_for_change(millis) {
+    fn end_visual(&self) {
+        self.desktop.end_visual();
+    }
+    fn wait_for_change(&self, millis: u64, visual: Option<&Window>) {
+        if !self.desktop.wait_for_change(millis, visual) {
             self.wait(millis);
         }
     }

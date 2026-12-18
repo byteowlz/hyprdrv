@@ -42,6 +42,10 @@ talk-kinglet: build
 talk-earlybird $root=env("HYPRDRV_EARLYBIRD_ROOT", env("HOME") + "/.local/share/ears/earlybird-29m"): build
     bash scripts/voice-fast.sh --earlybird "$root" "${CARGO_TARGET_DIR:-target}/debug/hyprdrv" talk
 
+# Replay generated BGRA frames through the local motion sampler.
+check-motion:
+    cargo test --locked --lib window_stream::tests::replay_motion -- --ignored --nocapture
+
 speech-check:
     cargo run --locked -- talk --check
 

@@ -1,6 +1,6 @@
 //! Same-process Cua runtime, owned by a single goal worker. Window and
 //! element handles never cross the model or Pi boundary.
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -29,8 +29,12 @@ use crate::goal::Action;
 
 #[path = "ax_wake.rs"]
 mod ax_wake;
+#[path = "motion.rs"]
+mod motion;
 #[path = "perception.rs"]
 mod perception;
+#[path = "window_stream.rs"]
+mod window_stream;
 
 type Result<T> = std::result::Result<T, &'static str>;
 const ACCESS: &str = "Allow hyprdrv in Privacy & Security → Accessibility, then reopen it.";
@@ -406,6 +410,7 @@ pub(crate) struct Driver {
     cancelled: Arc<AtomicBool>,
     latest: Cell<u64>,
     wake: Cell<Option<ax_wake::Watch>>,
+    preview: RefCell<Option<window_stream::Watch>>,
 }
 
 impl Driver {
@@ -438,6 +443,7 @@ impl Driver {
             cancelled,
             latest: Cell::new(0),
             wake: Cell::new(None),
+            preview: RefCell::new(None),
         })
     }
 
@@ -504,15 +510,63 @@ impl Driver {
 
     /// True means this interval was handled here. Only a fresh observation
     /// can establish whether the target actually changed.
-    pub(crate) fn wait_for_change(&self, millis: u64) -> bool {
+    pub(crate) fn wait_for_change(&self, millis: u64, visual: Option<&Window>) -> bool {
         if self.cancelled.load(Ordering::Acquire) {
             self.wake.set(None);
             return true;
         }
+        if let Some(window) = visual
+            && let Some(preview) = self.preview.borrow().as_ref().filter(|w| w.matches(window))
+        {
+            let mut observer = self.wake.take();
+            let waited = preview.wait(Duration::from_millis(millis), || {
+                let fired = ax_wake::pending(&mut observer);
+                if fired {
+                    observer = None;
+                }
+                fired
+            });
+            self.wake.set(observer);
+            if waited {
+                return true;
+            }
+        }
         ax_wake::wait_once(&self.wake, |watch| watch.wait(millis))
     }
 
+    pub(crate) fn end_visual(&self) {
+        self.preview.take();
+    }
+
     pub(crate) fn observe(&self, window: &Window, vision: bool) -> Result<Frame> {
+        if !vision
+            || self
+                .preview
+                .borrow()
+                .as_ref()
+                .is_some_and(|p| !p.matches(window))
+        {
+            self.end_visual();
+        }
+        // Clear only earlier hints. A change during a slow Cua read is
+        // still relevant to the next request.
+        if let Some(preview) = self.preview.borrow().as_ref() {
+            preview.reset();
+        }
+        // This is the only entry to preview capture. Wait for a reviewed,
+        // unprotected, exact-window Cua read before starting the stream.
+        let frame = self
+            .read(window, vision)
+            .inspect_err(|_| self.end_visual())?;
+        if vision {
+            self.preview.borrow_mut().get_or_insert_with(|| {
+                window_stream::Watch::arm(window, Arc::clone(&self.cancelled))
+            });
+        }
+        Ok(frame)
+    }
+
+    fn read(&self, window: &Window, vision: bool) -> Result<Frame> {
         self.wake
             .set(self.wake.take().filter(|w| w.matches(window)));
         self.alive()?;
@@ -595,7 +649,9 @@ impl Driver {
                 action,
                 Action::Pixel { .. } | Action::Drag { .. } | Action::Scroll { .. }
             );
-        let fresh = self.observe(&frame.window, visual)?;
+        // The preflight may need only AX even in a visual session.
+        // It must neither start a new stream nor end the approved one.
+        let fresh = self.read(&frame.window, visual)?;
         self.latest.set(0);
         if frame.title != fresh.title
             || frame.focus != fresh.focus
@@ -699,6 +755,9 @@ impl Driver {
             return Err(STALE);
         }
         self.alive()?;
+        if let Some(preview) = self.preview.borrow().as_ref() {
+            preview.reset();
+        }
         let reply = self
             .runtime
             .block_on(self.sdk.call_tool(tool.to_owned(), json))

@@ -135,7 +135,8 @@ pub(crate) trait Host {
     ) -> Result<Option<usize>> {
         Ok(None)
     }
-    fn wait_for_change(&self, millis: u64) {
+    fn end_visual(&self) {}
+    fn wait_for_change(&self, millis: u64, _visual: Option<&Window>) {
         self.wait(millis);
     }
     fn rerank(&self) -> bool {
@@ -198,8 +199,10 @@ fn refresh(
     expected: Expect,
 ) -> Result<Option<Frame>> {
     let mut latest = None;
+    let visual =
+        (current.image.is_some() && matches!(expected, Expect::Change)).then_some(&current.window);
     for &delay in delays {
-        host.wait_for_change(delay);
+        host.wait_for_change(delay, visual);
         check()?;
         match host.observe(&current.window, current.image.is_some()) {
             Ok(observed) => {
@@ -235,10 +238,12 @@ fn refresh(
     });
     *windows = refreshed;
     if gone {
+        host.end_visual();
         return Ok(None);
     }
     let next = latest.ok_or("Couldn’t verify the original window. Check it before retrying.")?;
     if opened && !next.changed_from(current) {
+        host.end_visual();
         return Ok(None);
     }
     Ok(Some(next))
@@ -582,14 +587,25 @@ pub(crate) fn execute(host: &impl Host, goal: &str, initial: Option<String>) -> 
                 let key = (target.pid, target.bundle.clone());
                 let new_app = !apps.is_empty() && !apps.contains(&key);
                 let new_image = vision && !visual.iter().any(|w| same(w, target));
+                if frame
+                    .as_ref()
+                    .is_some_and(|old| !vision || !same(&old.window, target))
+                {
+                    host.end_visual();
+                }
                 if new_app || new_image {
                     let what = if new_image {
                         "window text and screenshots"
                     } else {
                         "window text"
                     };
+                    let preview = if new_image {
+                        " While using this window, hyprdrv also checks small live previews locally for motion."
+                    } else {
+                        ""
+                    };
                     host.review(format!(
-                        "Use {} and share its {what} with the planner and its title and navigation labels with the decision model for this goal?",
+                        "Use {} and share its {what} with the planner and its title and navigation labels with the decision model for this goal?{preview}",
                         target.app
                     ))?;
                     check()?;
@@ -760,6 +776,7 @@ pub(crate) fn execute(host: &impl Host, goal: &str, initial: Option<String>) -> 
                 format!("{detail}. {result}")
             }
             Step::Launch(_) | Step::Act(_) => {
+                host.end_visual();
                 let name = match &proposal {
                     Step::Launch(name) => name.as_str(),
                     Step::Act(a) => a.label,

@@ -15,6 +15,7 @@ cua-driver-sdk = { git = "https://github.com/trycua/cua", rev = "2afa50dc61564eb
 cua-driver-contract = { git = "https://github.com/trycua/cua", rev = "2afa50dc61564ebc4ea2c7cdb273303c52044c7b" }
 platform-macos = { git = "https://github.com/trycua/cua", rev = "2afa50dc61564ebc4ea2c7cdb273303c52044c7b" }
 tokio = { version = "1", features = ["rt-multi-thread", "time"] }
+screencapturekit = { version = "8.0.1", features = ["macos_15_0"] }
 block2 = "0.6"
 objc2-av-foundation = { version = "0.3", default-features = false, features = ["std", "AVCaptureDevice", "AVMediaFormat", "block2"] }
 cpal = "0.16"

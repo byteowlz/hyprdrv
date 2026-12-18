@@ -40,6 +40,12 @@ impl Driver {
             rx,
             alive,
             || ax_wake::pending(&mut watch),
+            |window| {
+                self.preview
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|p| p.matches(window) && p.settled())
+            },
             |window, vision| {
                 let mut observed = self.observe(window, vision)?;
                 // observe() verifies the exact target and its focus handle. Its
@@ -58,8 +64,8 @@ fn pinned(windows: Vec<Window>, target: &Window) -> Result<Window> {
         .ok_or(STALE)
 }
 
-// A storm of layout notifications must not turn visual mode into a video
-// stream. Measure delays from the end of each read, including slow AX walks.
+// Keep full Cua reads infrequent even if AX notifications arrive in bursts.
+// The window preview is independent. Measure delays after slow AX walks.
 fn due(age: Duration, vision: bool, hinted: bool) -> bool {
     let ms = match (vision, hinted) {
         (false, true) => 120,
@@ -75,6 +81,7 @@ fn monitor<T>(
     rx: &Receiver<T>,
     check: impl Fn() -> Result<()>,
     mut hinted: impl FnMut() -> bool,
+    mut settled: impl FnMut(&Window) -> bool,
     mut read: impl FnMut(&Window, bool) -> Result<Frame>,
 ) -> Result<Option<T>> {
     let start = Instant::now();
@@ -100,7 +107,12 @@ fn monitor<T>(
             let vision = frame.image.is_some();
             // Always validate a ready answer, including fast responses and
             // applications that never publish accessibility notifications.
-            if reply.is_some() || due(last.elapsed(), vision, dirty) {
+            if reply.is_some()
+                || due(last.elapsed(), vision, dirty)
+                || (vision
+                    && last.elapsed() >= Duration::from_millis(120)
+                    && settled(&frame.window))
+            {
                 let fresh = read(&frame.window, vision)?;
                 alive()?;
                 if !fresh.window.same_target(&frame.window) || fresh.image.is_some() != vision {
@@ -174,6 +186,7 @@ mod tests {
             &reply(),
             || Ok(()),
             || panic!("no observer"),
+            |_| false,
             |_, _| panic!("no capture"),
         );
         assert_eq!(answer, Ok(Some(7)));
@@ -200,6 +213,7 @@ mod tests {
             &reply(),
             || Ok(()),
             || true,
+            |_| false,
             |w, vision| {
                 assert_eq!(w.id, 21);
                 assert!(!vision);
@@ -221,6 +235,7 @@ mod tests {
             &rx,
             || Ok(()),
             || true,
+            |_| panic!("AX alone never polls previews"),
             |_, vision| {
                 assert!(!vision);
                 let mut new = frame();
@@ -240,6 +255,7 @@ mod tests {
             &reply(),
             || Ok(()),
             || false,
+            |_| false,
             |w, _| {
                 let mut fresh = frame();
                 let mut background = w.clone();
@@ -261,6 +277,7 @@ mod tests {
             &reply(),
             || Ok(()),
             || false,
+            |_| false,
             |w, vision| {
                 assert_eq!(w.id, 21);
                 assert!(vision);
@@ -274,6 +291,37 @@ mod tests {
     }
 
     #[test]
+    fn preview_wakes_visual_reads_but_only_cua_can_invalidate_the_reply() {
+        for changed in [false, true] {
+            let mut f = frame();
+            f.image = Some("before".into());
+            let (tx, rx) = mpsc::channel();
+            let hinted = Cell::new(false);
+            let result = monitor(
+                Some(&mut f),
+                &rx,
+                || Ok(()),
+                || false,
+                |window| {
+                    assert_eq!(window.id, 21);
+                    hinted.set(true);
+                    true
+                },
+                |_, vision| {
+                    assert!(vision && hinted.get());
+                    let mut fresh = frame();
+                    fresh.image = Some(if changed { "after" } else { "before" }.into());
+                    fresh.revision = 8;
+                    tx.send(7).unwrap();
+                    Ok(fresh)
+                },
+            );
+            assert_eq!(result, Ok((!changed).then_some(7)));
+            assert_eq!(f.revision, 8);
+        }
+    }
+
+    #[test]
     fn scope_drift_secure_fields_and_cancellation_drop_the_reply() {
         let mut f = frame();
         for case in 0..5 {
@@ -283,6 +331,7 @@ mod tests {
                 &reply(),
                 || if cancelled.get() { Err(STOP) } else { Ok(()) },
                 || false,
+                |_| false,
                 |_, _| {
                     let mut obs = frame();
                     match case {
@@ -330,6 +379,7 @@ mod tests {
             &rx,
             || Ok(()),
             || true,
+            |_| false,
             |_, _| {
                 reads += 1;
                 tx.send(7).unwrap();
@@ -348,6 +398,7 @@ mod tests {
             &reply(),
             || Err(STOP),
             || panic!("cancelled"),
+            |_| false,
             |_, _| panic!("cancelled"),
         );
         assert_eq!(result, Err(STOP));
@@ -358,6 +409,7 @@ mod tests {
             &rx,
             || Ok(()),
             || panic!("disconnected"),
+            |_| false,
             |_, _| panic!("disconnected"),
         );
         assert_eq!(result, Err(UNAVAILABLE));

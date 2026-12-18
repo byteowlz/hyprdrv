@@ -18,6 +18,8 @@ struct Script {
     actions: RefCell<Vec<Action>>,
     reviews: RefCell<Vec<String>>,
     images: RefCell<Vec<bool>>,
+    waits: RefCell<Vec<(u64, Option<Window>)>>,
+    visual_stops: Cell<usize>,
     deny: bool,
     cancelled: Cell<bool>,
     cancel_on_input: bool,
@@ -49,6 +51,8 @@ impl Script {
             actions: RefCell::default(),
             reviews: RefCell::default(),
             images: RefCell::default(),
+            waits: RefCell::default(),
+            visual_stops: Cell::new(0),
             deny: false,
             cancelled: Cell::new(false),
             cancel_on_input: false,
@@ -268,6 +272,12 @@ impl Host for Script {
         self.reviews.borrow_mut().push(label);
         if self.deny { Err("refused") } else { Ok(()) }
     }
+    fn end_visual(&self) {
+        self.visual_stops.set(self.visual_stops.get() + 1);
+    }
+    fn wait_for_change(&self, millis: u64, visual: Option<&Window>) {
+        self.waits.borrow_mut().push((millis, visual.cloned()));
+    }
     fn wait(&self, _: u64) {}
 }
 
@@ -383,8 +393,15 @@ fn vision_consent_is_scoped_to_one_window_and_images_expire() {
         answer(),
     ]);
     host.run().unwrap();
-    assert_eq!(host.reviews.borrow().len(), 3);
+    let reviews = host.reviews.borrow();
+    assert_eq!(reviews.len(), 3);
+    for (i, label) in reviews.iter().enumerate() {
+        assert_eq!(label.contains("screenshots"), i != 1);
+        assert_eq!(label.contains("previews locally"), i != 1);
+    }
     assert_eq!(*host.images.borrow(), [false, true, true, false, true]);
+    assert_eq!(*host.waits.borrow(), [(450, Some(window(1)))]);
+    assert_eq!(host.visual_stops.get(), 1);
     let mut denied = Script::new(vec![Step::Observe {
         window: 1,
         vision: true,
@@ -392,6 +409,60 @@ fn vision_consent_is_scoped_to_one_window_and_images_expire() {
     denied.deny = true;
     assert_eq!(denied.run(), Err("refused"));
     assert_eq!(*denied.images.borrow(), [false]);
+    assert_eq!(denied.observations.get(), 0);
+    assert!(denied.waits.borrow().is_empty());
+}
+
+fn visual_mail() -> Step {
+    Step::Observe {
+        window: 1,
+        vision: true,
+    }
+}
+
+#[test]
+fn motion_wakes_only_apply_while_the_view_is_visual() {
+    let host = Script::new(vec![visual_mail(), click(0), observe(), click(1), answer()]);
+    assert_eq!(host.run().unwrap(), "One result.");
+    assert_eq!(host.reviews.borrow().len(), 1);
+    assert_eq!(host.visual_stops.get(), 1);
+    assert_eq!(*host.waits.borrow(), [(65, Some(window(1))), (65, None)]);
+    assert_eq!(host.observations.get(), 4);
+    assert_eq!(*host.images.borrow(), [false, true, true, false, false]);
+}
+
+#[test]
+fn a_motion_hint_cannot_verify_an_unchanged_input_or_allow_a_retry() {
+    for next in [answer(), click(0)] {
+        let mut host = Script::new(vec![visual_mail(), click(0), Step::Wait, next]);
+        host.frozen = true;
+        assert!(host.run().is_err());
+        assert_eq!(*host.actions.borrow(), [Action::Click { index: 0 }]);
+        assert_eq!(
+            *host.waits.borrow(),
+            [65, 180, 360, 450].map(|ms| (ms, Some(window(1))))
+        );
+        assert_eq!(host.observations.get(), 5);
+    }
+}
+
+#[test]
+fn losing_the_visual_window_stops_motion_checks_before_handoff() {
+    let mut host = Script::new(vec![
+        visual_mail(),
+        click(0),
+        observe(),
+        Step::Wait,
+        answer(),
+    ]);
+    host.replace_after = Some(1);
+    assert_eq!(host.run().unwrap(), "One result.");
+    assert_eq!(host.visual_stops.get(), 1);
+    assert_eq!(*host.waits.borrow(), [(65, Some(window(1))), (450, None)]);
+    assert_eq!(*host.images.borrow(), [false, true, false, false, false]);
+    let reviews = host.reviews.borrow();
+    assert_eq!(reviews.len(), 2);
+    assert!(reviews[1].contains("Reader") && !reviews[1].contains("screenshots"));
 }
 
 #[test]
@@ -538,6 +609,8 @@ fn one_navigation_plan_uses_fresh_handles_and_returns_only_for_the_answer() {
     );
     assert!(host.reviews.borrow().is_empty());
     assert!(host.choices.borrow().is_empty());
+    assert_eq!(*host.waits.borrow(), [(65, None), (65, None)]);
+    assert_eq!(host.observations.get(), 3);
     let plans = host.requests.borrow();
     assert_eq!(plans.len(), 2);
     assert!(plans[1].last().unwrap().contains("April 2026"));
@@ -1021,6 +1094,7 @@ fn streamed_find_waits_for_focus_then_types_once_without_return() {
     );
     assert_eq!(host.requests.borrow().len(), 2);
     assert!(host.reviews.borrow().is_empty());
+    assert_eq!(*host.waits.borrow(), [(65, None), (180, None), (65, None)]);
 }
 
 #[test]

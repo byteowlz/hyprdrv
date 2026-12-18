@@ -83,8 +83,9 @@ The planner gets open app names and bounded text from selected windows,
 including readable field values, document content and control labels. The
 first app is covered by the goal review. Additional apps and the first
 screenshot of each window prompt separately. Once approved, visual mode
-can refresh that window’s image on subsequent steps. The model provider
-can receive and log these observations. Use trusted providers and close
+can refresh that window’s image on subsequent steps and monitor small
+previews of that window locally for motion. The model provider can
+receive and log the requested screenshots and text. Use trusted providers and close
 unrelated sensitive content.
 
 The driver targets one process and window at a time. It can launch apps
@@ -203,13 +204,38 @@ reject the request.
 The driver listens for Accessibility changes while checking the result
 of each input. A notification can trigger an earlier read. Timed checks
 still work if the app sends no notification. The next click requires a
-new matching title or selection in the same active window. The route
-uses no video stream and cannot approve a consequential action.
+new matching title or selection in the same active window. This path
+uses Accessibility alone and cannot approve a consequential action.
 
 While the planner works, the desktop worker watches the same window and
 checks again when the reply arrives. It refreshes screenshots only for
 a window already in visual mode. A changed window invalidates the reply.
 After two consecutive retries the task stops if the window keeps changing.
+
+### Waiting for visual changes
+
+After you approve screenshots for a window and Cua successfully reads it,
+hyprdrv can start a local ScreenCaptureKit stream for that window. It
+keeps one 64×36 brightness preview in memory. It captures no audio, sends
+no previews to the planner and stops on a window handoff, exit from
+visual mode, cancellation or goal completion. If the stream is unavailable,
+hyprdrv keeps using Accessibility notifications and timed window checks.
+The signed app bundle is recommended on macOS versions that require
+direct capture consent.
+
+A visual action or wait can trigger a fresh read as soon as the picture
+settles. A second steady frame or 35 ms with no further motion ends the
+wait. Continuous animation gets a 120 ms settling budget from the first
+detected change. This excludes the time to read the window and run the
+model. A small high-contrast change can also wake a read. During inference,
+settled motion can trigger an earlier check of a pending reply. The preview
+only controls timing. Cua still verifies the actual window, controls and
+full image before pixel input.
+
+Run `just check-motion` to time simulated transitions without accessing
+your desktop. For real goals, `HYPRDRV_TIMING=1` prints timing events
+including `preview_started`, `preview_unavailable`, `preview_settled`
+and `preview_poll` without recording window content.
 
 After an input without a confirmed navigation target, the optional
 decision model can check progress in parallel with the planner. It sees
