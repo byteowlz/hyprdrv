@@ -16,12 +16,15 @@ struct Script {
     cancel_on_input: bool,
     frozen: bool,
     window_reads: Cell<usize>,
+    observations: Cell<usize>,
     replace_after: Option<usize>,
     pages: Vec<Frame>,
     transition: Cell<Option<Frame>>,
     choices: RefCell<Vec<(String, Vec<String>)>>,
     choice: Option<usize>,
     cancel_on_choice: bool,
+    hint: Cell<Option<feedback::Hint>>,
+    invalidations: Cell<usize>,
 }
 
 impl Script {
@@ -37,12 +40,15 @@ impl Script {
             cancel_on_input: false,
             frozen: false,
             window_reads: Cell::new(0),
+            observations: Cell::new(0),
             replace_after: None,
             pages: Vec::new(),
             transition: Cell::new(None),
             choices: RefCell::default(),
             choice: None,
             cancel_on_choice: false,
+            hint: Cell::new(None),
+            invalidations: Cell::new(0),
         }
     }
 
@@ -94,6 +100,7 @@ impl Host for Script {
         self.alive()
     }
     fn observe(&self, window: &Window, vision: bool) -> Result<Frame> {
+        self.observations.set(self.observations.get() + 1);
         if window.id == 1
             && !self.actions.borrow().is_empty()
             && self
@@ -129,7 +136,14 @@ impl Host for Script {
         }
         Ok(f)
     }
-    fn plan(&self, _: &str, observations: &[String], image: Option<&str>) -> Result<Step> {
+    fn plan(
+        &self,
+        _: &str,
+        observations: &[String],
+        current: Option<&mut Frame>,
+        outcome: Option<feedback::Evidence>,
+    ) -> Result<Plan> {
+        let image = current.as_ref().and_then(|f| f.image.as_deref());
         self.requests.borrow_mut().push(observations.to_vec());
         self.images.borrow_mut().push(image.is_some());
         let next = self
@@ -140,7 +154,12 @@ impl Host for Script {
         if self.cancel_on_input && matches!(next, Step::Input(_)) {
             self.cancelled.set(true);
         }
-        Ok(next)
+        if self.invalidations.get() > 0 {
+            self.invalidations.set(self.invalidations.get() - 1);
+            return Ok(Plan::Changed);
+        }
+        let hint = outcome.and_then(|_| self.hint.take());
+        Ok(Plan::Ready(next, hint))
     }
     fn launch(&self, _: &str) -> Result<String> {
         Ok("app in front".into())
@@ -148,7 +167,7 @@ impl Host for Script {
     fn shortcut(&self, _: commands::Action) -> Result<String> {
         panic!("unexpected shortcut")
     }
-    fn choose_control(&self, target: &str, names: &[&str]) -> Option<usize> {
+    fn choose_control(&self, _: &mut Frame, target: &str, names: &[&str]) -> Result<Option<usize>> {
         self.choices.borrow_mut().push((
             target.to_owned(),
             names.iter().map(|name| name.to_string()).collect(),
@@ -156,7 +175,7 @@ impl Host for Script {
         if self.cancel_on_choice {
             self.cancelled.set(true);
         }
-        self.choice
+        Ok(self.choice)
     }
     fn input(&self, frame: &Frame, action: &Action) -> Result<()> {
         if let Some(page) = self.pages.get(self.actions.borrow().len()) {
@@ -360,6 +379,21 @@ fn observation_grant_is_not_reused_for_another_app_or_another_goal() {
 }
 
 #[test]
+fn lost_frontmost_target_is_rejected_before_reading_after_planning_or_review() {
+    for vision in [false, true] {
+        let mut host = Script::new(vec![Step::Observe { window: 0, vision }, answer()]);
+        host.replace_after = Some(1);
+        assert_eq!(
+            host.run(),
+            Err("The active window changed. Nothing was read.")
+        );
+        assert_eq!(host.observations.get(), 0);
+        assert_eq!(host.reviews.borrow().len(), usize::from(vision));
+        assert!(host.actions.borrow().is_empty());
+    }
+}
+
+#[test]
 fn closing_the_original_window_requires_reobservation_even_after_a_delay() {
     for delay in [false, true] {
         let mut steps = vec![observe(), click(0)];
@@ -368,7 +402,7 @@ fn closing_the_original_window_requires_reobservation_even_after_a_delay() {
         }
         steps.extend([observe(), answer()]);
         let mut host = Script::new(steps);
-        host.replace_after = Some(if delay { 2 } else { 1 });
+        host.replace_after = Some(if delay { 3 } else { 2 });
         host.frozen = true;
         assert_eq!(host.run().unwrap(), "One result.");
         assert_eq!(host.actions.borrow().len(), 1);
@@ -385,7 +419,7 @@ fn closing_the_original_window_requires_reobservation_even_after_a_delay() {
     }
     for next in [answer(), click(0)] {
         let mut host = Script::new(vec![observe(), click(0), next]);
-        host.replace_after = Some(1);
+        host.replace_after = Some(2);
         assert!(host.run().is_err());
         assert_eq!(host.actions.borrow().len(), 1);
     }
@@ -572,9 +606,9 @@ fn an_unrelated_repaint_cannot_verify_the_last_navigation_click() {
 fn a_control_or_title_cannot_substitute_another_year() {
     let mut host = Script::new(vec![]);
     host.choice = Some(0);
-    let screen = page("Accounts", &[(7, "AXLink 2025 Balance")]);
+    let mut screen = page("Accounts", &[(7, "AXLink 2025 Balance")]);
     assert_eq!(
-        route::select(&host, "Check balance", &screen, "2024 Balance"),
+        route::select(&host, "Check balance", &mut screen, "2024 Balance", false).unwrap(),
         None
     );
     assert!(host.choices.borrow().is_empty());
@@ -592,15 +626,15 @@ fn a_control_or_title_cannot_substitute_another_year() {
 fn a_shortlist_must_not_hide_plausible_options_or_resolve_duplicates() {
     let mut host = Script::new(vec![]);
     host.choice = Some(0);
-    let duplicate = page(
+    let mut duplicate = page(
         "Accounts",
         &[(8, "AXLink April invoices"), (9, "AXLink APRIL INVOICES")],
     );
     assert_eq!(
-        route::select(&host, "Show invoices", &duplicate, "Invoices"),
+        route::select(&host, "Show invoices", &mut duplicate, "Invoices", false).unwrap(),
         None
     );
-    let many = page(
+    let mut many = page(
         "Accounts",
         &[
             (1, "AXLink April invoices"),
@@ -613,7 +647,14 @@ fn a_shortlist_must_not_hide_plausible_options_or_resolve_duplicates() {
         ],
     );
     assert_eq!(
-        route::select(&host, "Show invoices", &many, "April invoices list"),
+        route::select(
+            &host,
+            "Show invoices",
+            &mut many,
+            "April invoices list",
+            false
+        )
+        .unwrap(),
         None
     );
     assert!(host.choices.borrow().is_empty());
@@ -625,23 +666,26 @@ fn route_waits_for_the_destination_and_uses_unique_numbered_headings() {
         page("Manual", &[(1, "AXLink 3.2. Enums")]),
         page("Enums - Manual", &[]),
     ]);
-    let book = page(
+    let mut book = page(
         "Manual",
         &[(1, "AXLink 3. Custom Types"), (2, "AXLink Custom Types")],
     );
     assert_eq!(
-        route::select(&host, "Find custom types", &book, "Custom Types"),
+        route::select(&host, "Find custom types", &mut book, "Custom Types", false).unwrap(),
         Some(2)
     );
     host.transition.set(Some(page("Loading", &[])));
     host.run().unwrap();
     assert!(host.choices.borrow().is_empty());
     assert_eq!(host.actions.borrow().len(), 1);
-    let same = page(
+    let mut same = page(
         "Manual",
         &[(1, "AXLink 3.2. Enums"), (2, "AXLink 4.2. Enums")],
     );
-    assert_eq!(route::select(&host, "Open Enums", &same, "Enums"), None);
+    assert_eq!(
+        route::select(&host, "Open Enums", &mut same, "Enums", false).unwrap(),
+        None
+    );
 }
 
 #[test]
@@ -658,9 +702,101 @@ fn missing_controls_or_changed_active_window_prevent_dispatch() {
 
     let mut host =
         Script::new(vec![navigate(&["Open my invoices"])]).with_pages(vec![invoice_options()]);
-    host.replace_after = Some(1);
+    host.replace_after = Some(2);
     host.choice = Some(1);
     assert!(host.run().is_err());
     assert!(host.actions.borrow().is_empty());
     assert_eq!(host.choices.borrow().len(), 1);
+}
+
+#[test]
+fn explicit_path_needs_no_initial_model_or_guessed_matches() {
+    let host = Script::new(vec![answer()]).with_pages(vec![
+        page("Mail", &[(2, "AXLink Inbox")]),
+        page("Inbox", &[(5, "AXLink 3. Invoices")]),
+        page("Invoices", &[]),
+    ]);
+    assert_eq!(
+        execute(&host, "Open Inbox → Invoices. What arrived today?", None).unwrap(),
+        "One result."
+    );
+    assert_eq!(host.requests.borrow().len(), 1);
+    assert_eq!(host.actions.borrow().len(), 2);
+    assert!(host.choices.borrow().is_empty());
+    let host =
+        Script::new(vec![Step::Ask("Which one?".into())]).with_pages(vec![invoice_options()]);
+    assert_eq!(
+        execute(&host, "Open Invoices → May", None).unwrap(),
+        "Which one?"
+    );
+    assert!(host.choices.borrow().is_empty());
+    assert!(host.actions.borrow().is_empty());
+    for text in [
+        "Do not open Inbox → Invoices",
+        "Open Inbox → Invoices. Stop.",
+        "Open Inbox → Mail. Don't do it. What now?",
+        "Open A → a",
+        "Open A → B → C → D → E → F",
+        "Open A → https://example.org",
+    ] {
+        assert!(route::opening(text).is_none(), "{text}");
+    }
+}
+
+#[test]
+fn current_window_read_is_explicit_and_never_grants_vision() {
+    let host = Script::new(vec![answer()]).with_pages(vec![page("Inbox", &[])]);
+    assert_eq!(
+        execute(&host, "In this window, what is new?", None).unwrap(),
+        "One result."
+    );
+    assert_eq!(host.requests.borrow().len(), 1);
+    assert!(!host.images.borrow()[0]);
+    assert!(host.actions.borrow().is_empty());
+    assert!(route::opening("What's new?").is_none());
+    assert!(
+        matches!(route::opening("In this window, open Inbox, then Invoices."), Some(Step::Navigate{targets,..}) if targets == ["inbox","invoices"])
+    );
+}
+
+#[test]
+fn changed_evidence_discards_the_proposal_and_bounds_replanning() {
+    let host = Script::new(vec![click(0), answer()]);
+    host.invalidations.set(1);
+    execute(&host, "In this window, what is new?", None).unwrap();
+    assert!(host.actions.borrow().is_empty());
+    assert!(
+        host.requests.borrow()[1]
+            .iter()
+            .any(|x| x.contains("Discarded"))
+    );
+    let host = Script::new(vec![answer(), answer(), answer()]);
+    host.invalidations.set(3);
+    assert!(execute(&host, "In this window, what is new?", None).is_err());
+    assert!(host.actions.borrow().is_empty());
+}
+
+#[test]
+fn feedback_can_only_defer_actions_and_cannot_verify_success() {
+    use feedback::Hint::*;
+    for hint in [Complete, Wait, Ambiguous, Replan] {
+        let host = Script::new(vec![observe(), click(0), click(1), answer()]).with_pages(vec![
+            page("Mail", &[(0, "AXLink Inbox")]),
+            page("Inbox", &[(1, "AXLink Invoices")]),
+        ]);
+        host.hint.set(Some(hint));
+        host.run().unwrap();
+        assert_eq!(host.actions.borrow().len(), 1);
+        assert!(
+            host.requests.borrow()[3]
+                .iter()
+                .any(|s| s == hint.receipt())
+        );
+    }
+    let mut host = Script::new(vec![observe(), click(0), answer()])
+        .with_pages(vec![page("Inbox", &[(0, "AXLink Mail")])]);
+    host.frozen = true;
+    host.hint.set(Some(Complete));
+    assert!(host.run().is_err());
+    assert_eq!(host.actions.borrow().len(), 1);
 }

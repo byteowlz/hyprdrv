@@ -92,17 +92,20 @@ pub(super) fn resume(agent_mode: bool) -> El {
         .on_press::<Panel>(|_| {})
 }
 
-fn close(title: &'static str, y: f32) -> El {
+fn close(s: &Panel, title: &'static str, y: f32) -> El {
+    let session = s.session;
     chrome::tool(title, &icons::CLOSE)
-        .key(title)
+        .key(format!("{title}-{session}"))
         .absolute(END, y)
-        .on_press_tx(|p: &mut Panel, tx| {
-            tx.instant();
-            p.clear()
+        .on_press_tx(move |p: &mut Panel, tx| {
+            if p.session == session {
+                tx.instant();
+                p.clear()
+            }
         })
 }
 
-fn prompt(s: &Panel) -> El {
+fn microphone(s: &Panel) -> El {
     let empty = s.draft.text.is_empty();
     let mic = row()
         .absolute(6., 6.)
@@ -115,27 +118,44 @@ fn prompt(s: &Panel) -> El {
             17.,
             if empty { FG } else { MUTED },
         ));
-    let mic = if empty {
-        mic.key("mic")
-            .label("Start recording")
-            .help("Hold Space to talk or click to record")
+    if empty {
+        let session = s.session;
+        let busy = s.task.is_some();
+        mic.key(format!("mic-{session}-{busy}"))
+            .label(if busy {
+                "Stop and record a new command"
+            } else {
+                "Start recording"
+            })
+            .help(if busy {
+                "Hold Space or type to replace. Command + E to edit."
+            } else {
+                "Hold Space to talk or click to record"
+            })
             .cursor(rune::Cursor::Pointer)
             .hover(chrome::LINE)
-            .on_press_tx(|p: &mut Panel, tx| {
-                tx.instant();
-                p.start(false, tx)
+            .on_press_tx(move |p: &mut Panel, tx| {
+                if p.session == session {
+                    tx.instant();
+                    p.start(false, tx)
+                }
             })
     } else {
         mic.a11y_hidden()
-    };
+    }
+}
+
+fn prompt(s: &Panel) -> El {
+    let empty = s.draft.text.is_empty();
     let action = if empty {
         chrome::tool("Settings", &icons::SETTINGS)
             .key("settings")
             .help("Settings (Command + ,)")
             .on_press_tx(Panel::configure)
     } else {
+        let session = s.session;
         chrome::interactive("Submit command")
-            .key("submit")
+            .key(format!("submit-{session}"))
             .center()
             .size(32., 32.)
             .radius(16.)
@@ -143,7 +163,11 @@ fn prompt(s: &Panel) -> El {
             .hover(Color::WHITE)
             .press(MUTED)
             .child(chrome::icon(&icons::SEND, 17., chrome::BLACK))
-            .on_press_tx(Panel::submit)
+            .on_press_tx(move |p: &mut Panel, tx| {
+                if p.session == session {
+                    p.submit(tx)
+                }
+            })
     };
     let placeholder = if s.saved.is_some() {
         "Settings saved"
@@ -171,7 +195,7 @@ fn prompt(s: &Panel) -> El {
             false
         });
     pill()
-        .child(mic)
+        .child(microphone(s))
         .child(input)
         .child(
             el().absolute(290., 13.)
@@ -213,14 +237,17 @@ fn voice(s: &Panel) -> El {
         "Listening…"
     };
     let control = if finishing {
-        close("Cancel", 6.)
+        close(s, "Cancel", 6.)
     } else {
+        let session = s.session;
         chrome::tool("Finish recording", &icons::STOP)
-            .key("finish")
+            .key(format!("finish-{session}"))
             .absolute(END, 6.)
-            .on_press_tx(|p: &mut Panel, tx| {
-                tx.instant();
-                p.finish()
+            .on_press_tx(move |p: &mut Panel, tx| {
+                if p.session == session {
+                    tx.instant();
+                    p.finish()
+                }
             })
     };
     // Only the live microphone gets the green input indicator.
@@ -300,7 +327,7 @@ fn review(s: &Panel, step: &Review, h: f32) -> El {
                     s.confirm(id, alternate, tx)
                 }),
         )
-        .child(close("Cancel", y));
+        .child(close(s, "Cancel", y));
     if dual {
         surface = surface.child(
             row()
@@ -321,7 +348,7 @@ fn review(s: &Panel, step: &Review, h: f32) -> El {
     surface
 }
 
-fn result(title: &str, body: &str, h: f32, failed: bool) -> El {
+fn result(s: &Panel, title: &str, body: &str, h: f32, failed: bool) -> El {
     chrome::sheet()
         .size(SIZE.0, h)
         .child(
@@ -335,7 +362,7 @@ fn result(title: &str, body: &str, h: f32, failed: bool) -> El {
                         .color(if failed { ERROR } else { FG }),
                 ),
         )
-        .child(close("Close", 14.).absolute(292., 14.))
+        .child(close(s, "Close", 14.).absolute(292., 14.))
         .child(
             el().absolute(18., 54.)
                 .size(300., h - 70.)
@@ -360,12 +387,12 @@ pub(super) fn view(s: &Panel, h: f32) -> El {
     }
     if s.task.is_some() {
         return pill()
-            .child(el().absolute(16., 18.).size(8., 8.).radius(4.).fill(MUTED))
-            .child(status(&s.progress, 250.))
-            .child(close("Stop", 6.));
+            .child(microphone(s))
+            .child(status(&s.progress, 238.).absolute(48., 6.))
+            .child(close(s, "Stop", 6.));
     }
     if let Some((title, body)) = s.message() {
-        return result(title, body, h, matches!(s.phase, Phase::Error(_)));
+        return result(s, title, body, h, matches!(s.phase, Phase::Error(_)));
     }
     if s.recording.is_some() {
         return voice(s);

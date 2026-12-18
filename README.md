@@ -24,6 +24,13 @@ to show the overlay or **stop a running task** from another app. **Esc**
 cancels while the bar has focus. **Command + Q** quits while focused.
 Click the overlay to refocus it if an app activation interrupts a review.
 
+While a goal is running, focus the bar and **hold Space** or click **Mic**
+to replace it by voice. Start typing or paste to replace it with text.
+**Command + E** stops the task and brings its goal back for editing.
+Starting a correction cancels the old goal immediately, even if you
+discard the correction. A new goal gets its own review. A request already
+sent to a provider may finish, but its reply cannot drive the new goal.
+
 1. In macOS **System Settings → Privacy & Security → Accessibility**, allow
    the app or terminal you run. Relaunch it after granting access. For
    optional screenshots, allow Screen Recording as well.
@@ -39,6 +46,14 @@ caller's Mac permissions without reading a window. An installed app and
 a process launched from a terminal may have different permissions.
 `cargo run --locked -- check-models` tests the selected model routes
 without desktop data and reports scoped candidates on failure.
+
+To measure a real app switch on an unlocked Mac, run
+`cargo run --locked -- bench-start` with another app in front.
+It **opens Calculator** and reports the first status separately from
+confirmed foreground activation. The switch time is empty if Calculator
+was already in front. `cargo run --locked -- bench-start --schedule`
+times local routing and calendar selection only. It opens no apps and
+reads no appointments.
 
 ## Ask for a result
 
@@ -91,11 +106,18 @@ fallback to global mouse or keyboard control.
 
 ### Fast navigation
 
-For a path such as “Open Calendar, then Today”, the planner can give
-hyprdrv up to five names at once. Each step reads the active window
-again. A unique matching label, including a numbered heading, needs no
-model call. For a partial match the configured decision model can see
-the target name and up to three related control labels. It can pick one
+Type “Open Inbox → Invoices. What arrived today?” or say “In this
+window, open Inbox, then Invoices.” After goal approval, hyprdrv can
+follow two to five explicit labels immediately. It needs a unique
+literal match at every step and returns to the planner on a miss.
+Starting with “In this window” also lets it read the active window
+before the first planning call.
+
+For other requests the planner can supply up to five names at once.
+Each step reads the active window again. A unique matching label,
+including a numbered heading, needs no model call. For a partial match
+the configured decision model can see the target name and up to three
+related control labels. It can pick one
 or abstain. A missing decision model, incomplete control list, duplicate
 match or weak score sends the task back to the planner.
 
@@ -104,6 +126,19 @@ of each input. A notification can trigger an earlier read. Timed checks
 still work if the app sends no notification. The next click requires a
 new matching title or selection in the same active window. The route
 uses no video stream and cannot approve a consequential action.
+
+While the planner works, the desktop worker watches the same window and
+checks again when the reply arrives. It refreshes screenshots only for
+a window already in visual mode. A changed window invalidates the reply.
+After two consecutive retries the task stops if the window keeps changing.
+
+After an input without a confirmed navigation target, the optional
+decision model can check progress in parallel with the planner. It sees
+the goal, action type, whether the window changed, before and after titles
+and a few navigation labels. Its advice can prompt a wait or a fresh plan
+when the outcome looks unclear, off course or already complete. Late and
+low-confidence replies are ignored. Advice cannot verify success, approve
+an action or send input. These are separate provider requests.
 
 ## Use the Mac from Pi
 
@@ -287,7 +322,7 @@ Without a configured provider, a locally installed `~/.cargo/bin/dcsnmkr` can su
 actions for eligible requests using an already cached D3 Lite checkpoint.
 Cold CPU launches can be slow. General goals require a chat planner.
 
-To try a separate local decision model for navigation only, use a
+To use a local decision model for navigation and progress checks, use a
 service-capable build of dcsnmkr with a cached D3.1 Nano checkpoint.
 Start it in one terminal and open hyprdrv in another.
 
@@ -303,10 +338,11 @@ cargo run --locked -- talk
 ```
 
 Use a trusted loopback service. This experimental CPU text route receives
-the target and candidate labels at `/v1/systemone` without provider keys.
+the navigation and progress details above at `/v1/systemone` without
+provider keys.
 It has a 1.5 second deadline. The connection test adds a fixed “Today”
 control check. Unset `HYPRDRV_D31_PORT` and restart to use the saved
-decision settings for navigation. The initial shortcut decision and chat
+decision settings for both checks. The initial shortcut decision and chat
 planner always use the existing configuration.
 
 Optional `HYPRDRV_VQTRS_PORT` sends the goal and control labels to the

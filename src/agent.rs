@@ -314,7 +314,7 @@ fn reviewed_goal(
         ""
     };
     worker.review(
-        format!("Run automatically? The configured provider may see app names and window text. Decision models may see navigation labels. Allow navigation, clicks and typing. Pi gets the result.{local} Scroll for full goal.\n\n{goal}"),
+        format!("Run automatically? The configured provider may see app names and window text. Decision models may see the goal, window titles and navigation labels. Allow navigation, clicks and typing. Pi gets the result.{local} Scroll for full goal.\n\n{goal}"),
         None,
         None,
     )?;

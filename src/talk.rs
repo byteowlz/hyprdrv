@@ -44,11 +44,17 @@ enum Phase {
 
 #[derive(Default)]
 struct Panel {
+    // A rendered callback only belongs to the task, draft or recording that
+    // created it. A replacement must never receive the old view's control.
+    session: u64,
     recording: Option<Recording>,
+    #[cfg(test)]
+    next_recording: Option<Recording>,
     phase: Phase,
     held: bool,
     released: bool,
     focused: bool,
+    // Partial speech while recording. The exact user command while running.
     transcript: String,
     level: f32,
     services: Services,
@@ -105,6 +111,7 @@ impl Panel {
         let mut draft = TextEdit::new("");
         draft.focused = true;
         *self = Self {
+            session: self.session.wrapping_add(1),
             draft,
             agent_mode: self.agent_mode,
             #[cfg(test)]
@@ -122,6 +129,7 @@ impl Panel {
 
     fn submit(&mut self, tx: &mut Tx) {
         if !self.accepts_input()
+            || self.agent_mode
             || self.task.is_some()
             || self.recording.is_some()
             || self.settings.open
@@ -130,17 +138,15 @@ impl Panel {
             return;
         }
         let goal = std::mem::take(&mut self.draft.text);
-        self.begin(goal, false, tx);
+        self.begin(goal, tx);
     }
 
-    fn begin(&mut self, goal: String, spoken: bool, tx: &mut Tx) {
+    fn begin(&mut self, goal: String, tx: &mut Tx) {
         self.clear();
-        if !self.accepts_input() {
+        if !self.accepts_input() || self.agent_mode {
             return;
         }
-        if spoken {
-            self.transcript = goal.clone();
-        }
+        self.transcript = goal.clone();
         // UI tests must never start a live desktop operation.
         #[cfg(test)]
         if let Some(submitted) = &self.submitted {
@@ -226,17 +232,38 @@ impl Panel {
         changed
     }
 
+    fn replace_with_draft(&mut self, text: String) {
+        // Drop the worker and its review channel *before* accepting edits.
+        // No app grants, results or model replies belong to the replacement.
+        self.clear();
+        self.draft = TextEdit::new(text);
+        self.draft.focused = true;
+    }
+
     fn start(&mut self, held: bool, tx: &mut Tx) {
         if !self.accepts_input()
+            || self.agent_mode
             || self.recording.is_some()
-            || self.task.is_some()
             || self.settings.open
             || !self.draft.text.is_empty()
         {
             return;
         }
+        #[cfg(test)]
+        let synthetic = self.next_recording.take();
+        // A new push-to-talk gesture cancels the previous goal immediately,
+        // even if microphone setup or the replacement's final drain fails.
         self.clear();
-        match Recording::start() {
+        let open = Recording::start;
+        #[cfg(test)]
+        let open = || {
+            if self.submitted.is_some() {
+                synthetic.ok_or("Missing synthetic recording")
+            } else {
+                open()
+            }
+        };
+        match open() {
             Ok(recording) => {
                 self.held = held;
                 self.recording = Some(recording);
@@ -279,7 +306,7 @@ impl Panel {
         tx.instant();
         if matches!(self.phase, Phase::Finalized) {
             let goal = std::mem::take(&mut self.transcript);
-            self.begin(goal, true, tx);
+            self.begin(goal, tx);
             return true;
         }
         let mut changed = false;
@@ -346,6 +373,7 @@ impl Panel {
                 self.clear();
                 tx.quit();
             }
+            Key::Escape if tx.key_repeat() => {}
             Key::Escape => {
                 let dismiss = matches!(self.phase, Phase::Idle)
                     && self.task.is_none()
@@ -360,7 +388,12 @@ impl Panel {
             Key::Tab if self.review.as_ref().is_some_and(|r| r.alternate.is_some()) => {
                 self.alternate = !self.alternate
             }
-            _ if self.agent_mode || self.recording.is_some() || self.task.is_some() => return true,
+            _ if self.agent_mode || self.recording.is_some() => return true,
+            _ if self.task.is_some() && tx.key_repeat() => return true,
+            Key::Command('e') if self.task.is_some() => {
+                let goal = std::mem::take(&mut self.transcript);
+                self.replace_with_draft(goal);
+            }
             Key::Text(s)
                 if self.draft.text.is_empty() && s == " " && event.mods == Default::default() =>
             {
@@ -371,14 +404,18 @@ impl Panel {
             Key::Text(s)
                 if self.focused && !event.mods.ctrl && !event.mods.cmd && !event.mods.alt =>
             {
-                if self.draft.text.is_empty() {
-                    self.clear();
-                }
                 if !s.chars().any(char::is_control) {
+                    if self.draft.text.is_empty() {
+                        if s.trim().is_empty() {
+                            return true;
+                        }
+                        self.clear();
+                    }
                     self.draft.insert(s);
                     self.draft.focused = true;
                 }
             }
+            _ if self.task.is_some() => return true,
             Key::Backspace => {
                 self.draft.key(event, None);
             }
@@ -439,7 +476,23 @@ fn view(s: &Panel, _: &mut Cx<Panel>) -> El {
     if s.settings.open {
         return settings::view(&s.settings);
     }
-    bar::view(s, size.1).on_key_up(Panel::release)
+    let bar = bar::view(s, size.1).on_key_up(Panel::release);
+    if s.agent_mode || s.task.is_none() {
+        return bar;
+    }
+    let session = s.session;
+    bar.on_paste(move |p: &mut Panel, text, tx| {
+        let text = text.trim();
+        if p.session == session
+            && p.accepts_input()
+            && p.task.is_some()
+            && !text.is_empty()
+            && !text.chars().any(char::is_control)
+        {
+            tx.instant();
+            p.replace_with_draft(text.into());
+        }
+    })
 }
 
 pub fn run(services: Services) -> Result<(), String> {
@@ -677,6 +730,7 @@ mod tests {
                 Key::Text(" ".into()),
                 Key::Command(','),
                 Key::Command('l'),
+                Key::Command('e'),
                 Key::Text("abc".into()),
                 Key::Enter,
                 Key::Tab,
@@ -684,6 +738,8 @@ mod tests {
                 rt.key(event(key));
                 rt.frame(0.016);
             }
+            rt.paste("replacement");
+            rt.frame(0.016);
             assert!(rt.state.draft.text.is_empty());
             assert!(rt.state.recording.is_none());
             assert!(!rt.state.settings.open);
@@ -783,6 +839,180 @@ mod tests {
         panel.key(&event(Key::Escape), &mut tx);
         assert!(panel.task.is_none());
         assert!(receive.try_recv().is_err());
+    }
+
+    fn working() -> (Runtime<Panel>, Receiver<String>, Receiver<(u64, bool)>) {
+        let (send, receive) = std::sync::mpsc::channel();
+        let (task, approvals) = Task::synthetic();
+        let rt = runtime(Panel {
+            task: Some(task),
+            submitted: Some(send),
+            transcript: "Find the invoice".into(),
+            progress: "Working".into(),
+            executing: true,
+            ..ready()
+        });
+        (rt, receive, approvals)
+    }
+
+    #[test]
+    fn push_to_talk_interrupts_before_recording_and_waits_for_the_new_final() {
+        let (mut rt, submitted, old) = working();
+        let (recording, release, updates) = Recording::synthetic();
+        rt.state.next_recording = Some(recording);
+        for key in [
+            Key::Text(" ".into()),
+            Key::Text("x".into()),
+            Key::Command('e'),
+            Key::Enter,
+        ] {
+            rt.repeat_key(event(key));
+        }
+        rt.frame(0.016);
+        assert!(rt.state.task.is_some() && rt.state.recording.is_none());
+        assert_eq!(old.try_recv(), Err(TryRecvError::Empty));
+
+        rt.key(event(Key::Text(" ".into())));
+        rt.frame(0.016);
+        assert_eq!(old.try_recv(), Err(TryRecvError::Disconnected));
+        assert!(rt.state.task.is_none() && rt.state.held);
+        assert!(rt.state.transcript.is_empty());
+        rt.poll = Some(Panel::poll);
+        updates.send(Update::Listening).unwrap();
+        updates.send(Update::Preview("tentative".into())).unwrap();
+        rt.repeat_key(event(Key::Text(" ".into())));
+        rt.frame(0.016);
+        assert_eq!(rt.state.transcript, "tentative");
+        assert_eq!(release.try_recv(), Err(TryRecvError::Empty));
+        rt.key_up(event(Key::Text(" ".into())));
+        rt.frame(0.016);
+        assert!(release.try_recv().is_ok());
+        updates
+            .send(Update::Done(Ok("Check tomorrow".into())))
+            .unwrap();
+        rt.frame(0.016);
+        assert_eq!(submitted.try_recv(), Err(TryRecvError::Empty));
+        rt.frame(0.016);
+        assert_eq!(submitted.try_recv().as_deref(), Ok("Check tomorrow"));
+        assert!(rt.state.task.is_some());
+        assert_eq!(submitted.try_recv(), Err(TryRecvError::Empty));
+    }
+
+    #[test]
+    fn stopping_a_replacement_never_resumes_or_submits_either_command() {
+        for blur in [true, false] {
+            let (mut rt, submitted, old) = working();
+            let (recording, release, updates) = Recording::synthetic();
+            rt.state.next_recording = Some(recording);
+            rt.pointer_down(22., 22.);
+            rt.pointer_up(22., 22.);
+            rt.frame(0.016);
+            assert_eq!(old.try_recv(), Err(TryRecvError::Disconnected));
+            assert!(rt.state.recording.is_some() && !rt.state.held);
+            rt.poll = Some(Panel::poll);
+            rt.state.finish();
+            assert!(release.try_recv().is_ok());
+            updates
+                .send(Update::Done(Ok("Should never run".into())))
+                .unwrap();
+            if blur {
+                rt.state.focus(false, &mut Tx::default());
+            } else {
+                rt.key(event(Key::Escape));
+            }
+            rt.frame(0.016);
+            rt.frame(0.016);
+            assert!(rt.state.recording.is_none() && rt.state.task.is_none());
+            assert!(rt.state.transcript.is_empty());
+            assert_eq!(submitted.try_recv(), Err(TryRecvError::Empty));
+        }
+    }
+
+    #[test]
+    fn editing_preserves_only_the_original_command_and_invalidates_the_review() {
+        let (mut rt, submitted, old) = working();
+        rt.state.executing = false;
+        rt.state.review = Some(Review {
+            id: 33,
+            label: "Click Send?".into(),
+            point: None,
+            alternate: None,
+        });
+        rt.frame(0.016);
+        rt.key(event(Key::Command('e')));
+        rt.frame(0.016);
+        assert_eq!(old.try_recv(), Err(TryRecvError::Disconnected));
+        assert!(rt.state.review.is_none() && rt.state.task.is_none());
+        assert_eq!(rt.state.draft.text, "Find the invoice");
+        rt.state.confirm(33, false, &mut Tx::default());
+        rt.key(event(Key::Text(" from April".into())));
+        rt.frame(0.016);
+        assert_eq!(submitted.try_recv(), Err(TryRecvError::Empty));
+        rt.key(event(Key::Enter));
+        rt.frame(0.016);
+        assert_eq!(
+            submitted.try_recv().as_deref(),
+            Ok("Find the invoice from April")
+        );
+        assert!(rt.state.task.is_some() && rt.state.review.is_none());
+    }
+
+    #[test]
+    fn fresh_text_and_paste_start_an_independent_draft_until_return() {
+        for paste in [false, true] {
+            let (mut rt, submitted, old) = working();
+            if paste {
+                rt.paste("Open Calendar");
+            } else {
+                rt.key(event(Key::Text("O".into())));
+                rt.frame(0.016);
+                rt.key(event(Key::Text("pen Calendar".into())));
+            }
+            rt.frame(0.016);
+            assert_eq!(old.try_recv(), Err(TryRecvError::Disconnected));
+            assert_eq!(rt.state.draft.text, "Open Calendar");
+            assert!(rt.state.transcript.is_empty() && rt.state.task.is_none());
+            assert_eq!(submitted.try_recv(), Err(TryRecvError::Empty));
+            rt.key(event(Key::Enter));
+            rt.frame(0.016);
+            assert_eq!(submitted.try_recv().as_deref(), Ok("Open Calendar"));
+        }
+    }
+
+    #[test]
+    fn an_old_pointer_press_cannot_interrupt_a_new_task() {
+        for x in [22., 314.] {
+            let (mut rt, submitted, old) = working();
+            rt.pointer_down(x, 22.);
+            rt.frame(0.016);
+            rt.key(event(Key::Text("Replacement".into())));
+            rt.frame(0.016);
+            rt.key(event(Key::Enter));
+            rt.frame(0.016);
+            assert_eq!(old.try_recv(), Err(TryRecvError::Disconnected));
+            assert_eq!(submitted.try_recv().as_deref(), Ok("Replacement"));
+            rt.pointer_up(x, 22.);
+            rt.frame(0.016);
+            assert!(rt.state.task.is_some() && rt.state.recording.is_none());
+            assert_eq!(rt.state.transcript, "Replacement");
+        }
+    }
+
+    #[test]
+    fn a_fresh_key_in_the_submission_frame_also_stops_the_old_task() {
+        let (send, receive) = std::sync::mpsc::channel();
+        let mut rt = runtime(Panel {
+            submitted: Some(send),
+            ..ready()
+        });
+        rt.paste("Find a message");
+        rt.frame(0.016);
+        rt.key(event(Key::Enter));
+        rt.key(event(Key::Text("R".into())));
+        rt.frame(0.016);
+        assert_eq!(receive.try_recv().as_deref(), Ok("Find a message"));
+        assert!(rt.state.task.is_none());
+        assert_eq!(rt.state.draft.text, "R");
     }
 
     #[test]

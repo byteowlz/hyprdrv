@@ -14,7 +14,7 @@ use reqwest::{
 use serde::Deserialize;
 
 use crate::fast::{self, Choice};
-use crate::goal::route;
+use crate::goal::{feedback, route};
 use crate::planner::{self, Step};
 use crate::preferences::{self, Kind, Preferences};
 
@@ -29,6 +29,7 @@ struct Server {
     auth_token: Option<String>,
 }
 
+#[derive(Clone)]
 pub(crate) struct Gateway {
     route: Preferences,
     endpoint: Endpoint,
@@ -36,6 +37,7 @@ pub(crate) struct Gateway {
     client: Client,
 }
 
+#[derive(Clone)]
 enum Endpoint {
     Local { port: u16, token: String },
     Remote(Url),
@@ -388,6 +390,13 @@ impl Gateway {
         route::parse(&reply, model, names)
     }
 
+    pub(crate) fn feedback(&self, evidence: &feedback::Evidence) -> Option<feedback::Hint> {
+        let model = self.control_model()?;
+        let req = self.control_request()?.json(&evidence.request(model));
+        let reply = Self::send(req, 16384, Kind::Eavs).ok()?;
+        feedback::parse(&reply, model)
+    }
+
     pub fn decide(&self, goal: &str) -> Result<Choice, &'static str> {
         if self.route.decision_provider.is_empty() {
             return Ok(Choice::Plan);
@@ -673,11 +682,13 @@ mod tests {
     }
 
     #[test]
-    fn local_keyless_models_and_planning_use_direct_endpoints() {
+    fn local_keyless_planning_and_opt_in_feedback_use_their_own_endpoints() {
         use std::io::{BufRead, BufReader, Write};
         use std::net::TcpListener;
         let server = TcpListener::bind("127.0.0.1:0").unwrap();
-        let p = provider(&format!("http://{}", server.local_addr().unwrap()), "");
+        let addr = server.local_addr().unwrap();
+        let p = provider(&format!("http://{addr}"), "");
+        const MODEL: &str = "vllm-sr/d3.1-nano";
         let serve = std::thread::spawn(move || {
             for (route, reply) in [
                 (
@@ -689,6 +700,14 @@ mod tests {
                     serde_json::json!({"choices":[
                         {"message":{"role":"assistant","content":r#"{"step":"wait"}"#}}
                     ]}),
+                ),
+                (
+                    "POST /v1/systemone HTTP/1.1",
+                    serde_json::json!({"model": MODEL, "answers":{"outcome":{
+                        "type":"choice", "choice":"WAIT", "confidence":0.875,
+                        "probabilities":{"WAIT":0.9,"COMPLETE":0.025,"PROGRESS":0.025,
+                            "AMBIGUOUS":0.025,"REPLAN":0.025},
+                    }}}),
                 ),
             ] {
                 let (mut client, _) = server.accept().unwrap();
@@ -711,10 +730,14 @@ mod tests {
                         .unwrap();
                     let mut body = vec![0; len.parse().unwrap()];
                     reader.read_exact(&mut body).unwrap();
-                    assert_eq!(
-                        serde_json::from_slice::<serde_json::Value>(&body).unwrap()["model"],
-                        "example/model"
-                    );
+                    let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                    if route.starts_with("POST /v1/systemone") {
+                        assert_eq!(body["model"], MODEL);
+                        assert_eq!(body["questions"]["outcome"]["type"], "choice");
+                        assert_eq!(body["state"]["changed"], false);
+                    } else {
+                        assert_eq!(body["model"], "example/model");
+                    }
                 }
                 let body = reply.to_string();
                 write!(
@@ -732,6 +755,27 @@ mod tests {
         let api = Gateway::connect(root, p).unwrap();
         assert_eq!(api.decide("example"), Ok(Choice::Plan));
         assert!(matches!(api.plan("example", &[], None), Ok(Step::Wait)));
+        let window = crate::cua::Window {
+            pid: 7,
+            id: 21,
+            app: "Reader".into(),
+            bundle: "example.reader".into(),
+            active: true,
+        };
+        let frame =
+            crate::cua::Frame::synthetic(window, r#"{"title":"Loading","elements":[]}"#.into());
+        let action = crate::goal::Action::Scroll {
+            direction: "down".into(),
+            amount: 1,
+        };
+        let evidence =
+            feedback::Evidence::capture("Read details", &action, &frame, &frame).unwrap();
+        let mut api = api;
+        api.local_decider = None;
+        assert_eq!(api.feedback(&evidence), None);
+        api.local_decider = Some(addr.port());
+        api.route.key = "do-not-forward".into();
+        assert_eq!(api.feedback(&evidence), Some(feedback::Hint::Wait));
         serve.join().unwrap();
     }
 

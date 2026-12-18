@@ -51,6 +51,8 @@ const HELP: &str = "hyprdrv   Ask a desktop assistant
   hyprdrv agent                     Serve a Pi session over stdin/stdout with native review
   hyprdrv check-desktop             Check Cua and Mac permissions without reading a window
   hyprdrv check-models              Test configured inference routes without taking action
+  hyprdrv bench-start               Open Calculator and time foreground activation
+  hyprdrv bench-start --schedule    Time local routing only, without opening or reading a calendar
   hyprdrv talk --check              Check eaRS without opening the microphone
   hyprdrv guide                     Run the macOS guide (Ctrl+Option+Space)
   hyprdrv guide --hotkey CHORD      Use a different shortcut, e.g. ctrl+shift+g
@@ -59,6 +61,7 @@ const HELP: &str = "hyprdrv   Ask a desktop assistant
 Cmd+, opens provider settings. Cmd+L opens the planner picker.
 Type a goal and press Return. Shortcuts run immediately. Approve a desktop goal once.
 Hold Space to give a command through eaRS. Release to submit. Esc cancels. Cmd+Q quits.
+While a goal runs, hold Space or type to replace it. Cmd+E stops and edits the current goal.
 
 In guide mode, type a control name. Tab and Shift+Tab cycle matches. Esc dismisses the guide.
 The guide highlights controls and never activates them.";
@@ -92,6 +95,12 @@ pub fn run(services: Services) -> Result<(), String> {
         }
         #[cfg(target_os = "macos")]
         Some("check-models") if args.next().is_none() => gateway::check(),
+        #[cfg(target_os = "macos")]
+        Some("bench-start") => match args.next().as_deref() {
+            None => driver::bench_start::calculator(services),
+            Some("--schedule") if args.next().is_none() => driver::bench_start::schedule_only(),
+            _ => Err("Usage: hyprdrv bench-start [--schedule]".into()),
+        },
         #[cfg(target_os = "macos")]
         None | Some("talk") => match args.next().as_deref() {
             None => talk::run(services),

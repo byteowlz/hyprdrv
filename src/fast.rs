@@ -63,6 +63,14 @@ fn candidates(goal: &str) -> Vec<(&'static str, &'static str)> {
         .collect()
 }
 
+pub(crate) fn offers_movement(goal: &str) -> bool {
+    candidates(goal).iter().any(|(id, _)| {
+        ACTIONS
+            .iter()
+            .any(|a| a.id == *id && a.movement().is_some())
+    })
+}
+
 pub(crate) fn request(model: &str, goal: &str) -> Value {
     let criteria: Map<String, Value> = candidates(goal)
         .into_iter()

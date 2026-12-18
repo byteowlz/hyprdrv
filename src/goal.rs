@@ -12,6 +12,8 @@ use crate::planner::Step;
 use crate::retrieval;
 use crate::timing::Timing;
 
+#[path = "feedback.rs"]
+pub(crate) mod feedback;
 #[path = "policy.rs"]
 mod policy;
 #[path = "route.rs"]
@@ -57,18 +59,35 @@ pub(crate) enum Action {
     },
 }
 
+/// A response is usable only for the exact evidence the planner saw.
+pub(crate) enum Plan {
+    Changed,
+    Ready(Step, Option<feedback::Hint>),
+}
+
 pub(crate) trait Host {
     fn status(&self, status: &str) -> Result<()>;
     fn alive(&self) -> Result<()>;
     fn review(&self, label: String) -> Result<()>;
-    fn plan(&self, goal: &str, observations: &[String], image: Option<&str>) -> Result<Step>;
+    fn plan(
+        &self,
+        goal: &str,
+        observations: &[String],
+        current: Option<&mut Frame>,
+        outcome: Option<feedback::Evidence>,
+    ) -> Result<Plan>;
     fn windows(&self) -> Result<Vec<Window>>;
     fn observe(&self, window: &Window, vision: bool) -> Result<Frame>;
     fn input(&self, frame: &Frame, action: &Action) -> Result<()>;
     fn launch(&self, name: &str) -> Result<String>;
     fn shortcut(&self, shortcut: commands::Action) -> Result<String>;
-    fn choose_control(&self, _target: &str, _names: &[&str]) -> Option<usize> {
-        None
+    fn choose_control(
+        &self,
+        _current: &mut Frame,
+        _target: &str,
+        _names: &[&str],
+    ) -> Result<Option<usize>> {
+        Ok(None)
     }
     fn wait_for_change(&self, millis: u64) {
         self.wait(millis);
@@ -216,6 +235,24 @@ fn evidence(
     items
 }
 
+// A decision may slow down or interrupt a proposed action. It cannot
+// supply a new action, verify an effect, skip review or answer the user.
+fn reconcile(step: Step, hint: Option<feedback::Hint>, receipts: &mut Vec<String>) -> Option<Step> {
+    use feedback::Hint;
+    let Some(hint) = hint else { return Some(step) };
+    if matches!(step, Step::Ask(_) | Step::Wait | Step::Observe { .. }) {
+        return Some(step);
+    }
+    let intervention = match hint {
+        Hint::Progress => return Some(step),
+        Hint::Complete if matches!(step, Step::Answer(_)) => return Some(step),
+        Hint::Wait => Some(Step::Wait),
+        Hint::Complete | Hint::Ambiguous | Hint::Replan => None,
+    };
+    receipts.push(hint.receipt().to_owned());
+    intervention
+}
+
 pub(crate) fn execute(host: &impl Host, goal: &str, initial: Option<String>) -> Result<String> {
     let started = Instant::now();
     let check = || {
@@ -231,6 +268,16 @@ pub(crate) fn execute(host: &impl Host, goal: &str, initial: Option<String>) -> 
     let mut frame: Option<Frame> = None;
     let mut visual = Vec::<Window>::new();
     let mut apps = Vec::new();
+    let mut first_step = if initial.is_none()
+        && windows
+            .iter()
+            .any(|w| w.active && !policy::sensitive(&w.bundle))
+    {
+        route::opening(goal)
+    } else {
+        None
+    };
+    let mut direct = matches!(first_step, Some(Step::Navigate { .. }));
     let mut receipts = initial.into_iter().collect::<Vec<_>>();
     let mut prior = None;
     let mut verified = false;
@@ -241,19 +288,23 @@ pub(crate) fn execute(host: &impl Host, goal: &str, initial: Option<String>) -> 
     let mut interrupted = false;
     let mut pending = false;
     let mut handoff = false;
+    let mut outcome = None;
+    let mut changes = 0;
     for turn in 1..=MAX_TURNS {
         check()?;
         let mut selected = None;
         if let Some(target) = path.pop_front() {
             host.status(&format!("Finding {target}…"))?;
-            if let Some(f) = &frame
+            if let Some(f) = &mut frame
                 && windows.iter().any(|w| same(w, &f.window) && w.active)
-                && let Some(index) = route::select(host, goal, f, &target)
+                && let Some(index) = route::select(host, goal, f, &target, direct)?
             {
                 selected = Some(index);
             } else {
                 path.clear();
+                direct = false;
                 interrupted = true;
+                windows = app_list(host)?;
                 verified = false;
                 receipts.push("Route interrupted. No reliable unique control. No click sent. Inspect the current window before continuing.".into());
             }
@@ -262,7 +313,10 @@ pub(crate) fn execute(host: &impl Host, goal: &str, initial: Option<String>) -> 
         }
         let proposal = if let Some(index) = selected {
             Step::Input(Action::Click { index })
+        } else if let Some(first) = first_step.take() {
+            first
         } else {
+            direct = false;
             host.status(&format!("Planning · Step {turn} of {MAX_TURNS}"))?;
             let items = evidence(
                 goal,
@@ -274,13 +328,30 @@ pub(crate) fn execute(host: &impl Host, goal: &str, initial: Option<String>) -> 
             );
             check()?;
             time.mark("prepare");
-            let proposal = host.plan(
-                goal,
-                &items,
-                frame.as_ref().and_then(|f| f.image.as_deref()),
-            )?;
+            let plan = host.plan(goal, &items, frame.as_mut(), outcome.take())?;
+            check()?;
             time.mark("planner");
-            proposal
+            match plan {
+                Plan::Changed => {
+                    // A newer read superseded this proposal. Never dispatch it,
+                    // claim a result, or let a repaint clear a pending effect.
+                    changes += 1;
+                    if changes > 2 {
+                        return Err("The window kept changing. Try again when it settles.");
+                    }
+                    windows = app_list(host)?;
+                    receipts.push("Window changed during planning. Discarded the proposal. Use the current evidence.".into());
+                    continue;
+                }
+                Plan::Ready(step, hint) => {
+                    changes = 0;
+                    let Some(step) = reconcile(step, hint, &mut receipts) else {
+                        // One fresh plan without another decision on the same pair.
+                        continue;
+                    };
+                    step
+                }
+            }
         };
         check()?;
         if (pending || handoff)
@@ -330,7 +401,7 @@ pub(crate) fn execute(host: &impl Host, goal: &str, initial: Option<String>) -> 
                         "window text"
                     };
                     host.review(format!(
-                        "Use {} and share its {what} with the planner and navigation labels with the decision model for this goal?",
+                        "Use {} and share its {what} with the planner and its title and navigation labels with the decision model for this goal?",
                         target.app
                     ))?;
                     check()?;
@@ -342,6 +413,12 @@ pub(crate) fn execute(host: &impl Host, goal: &str, initial: Option<String>) -> 
                     visual.push(target.clone());
                 }
                 host.status(&format!("Reading {}…", target.app))?;
+                // Window zero means frontmost. Planning and review may have
+                // outlived that choice. Never silently substitute a new app.
+                if window == 0 && !app_list(host)?.iter().any(|w| w.active && same(w, target)) {
+                    return Err("The active window changed. Nothing was read.");
+                }
+                check()?;
                 let next = host.observe(target, vision)?;
                 handoff = false;
                 if let Some(old) = frame.take() {
@@ -461,6 +538,15 @@ pub(crate) fn execute(host: &impl Host, goal: &str, initial: Option<String>) -> 
                     idle += 1;
                     "Input sent, no change confirmed. Do not retry. Wait, inspect or ask."
                 };
+                // Deterministically verified hops need no decision call.
+                // Everything else can get a second opinion in parallel with
+                // the next planning turn, never with the next dispatch.
+                if (selected.is_none() || interrupted_here)
+                    && windows.iter().any(|w| w.active && same(w, &current.window))
+                    && let Some(after) = next.as_ref()
+                {
+                    outcome = feedback::Evidence::capture(goal, &action, &current, after);
+                }
                 let detail = receipt(&action, &current);
                 last_input = Some((current, action));
                 frame = next;

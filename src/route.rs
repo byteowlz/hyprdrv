@@ -2,7 +2,7 @@
 //! from the plan. Every handle and permission comes from the current window.
 use serde_json::{Value, json};
 
-use super::{Action, Frame, Host, policy};
+use super::{Action, Frame, Host, Result, Step, policy};
 
 const LIMIT: usize = 3;
 const NONE: &str = "NONE";
@@ -60,13 +60,105 @@ struct Candidate<'a> {
     score: usize,
 }
 
-pub(super) fn select(host: &impl Host, goal: &str, frame: &Frame, target: &str) -> Option<usize> {
+/// The user may name the active scope explicitly. A read can be prepared
+/// locally. Only an unambiguous series of literal labels can skip planning
+/// the first clicks. Alternative wording stays with the planner.
+pub(super) fn opening(goal: &str) -> Option<Step> {
+    let lower = goal.trim().to_lowercase();
+    if let Some(request) = lower
+        .strip_prefix("in this window, ")
+        .or_else(|| lower.strip_prefix("in this window "))
+    {
+        // Speech gives us words and punctuation instead of an arrow.
+        let spoken = request.replace(", then ", " → ").replace(" then ", " → ");
+        if let Some(path) = explicit_path(&spoken) {
+            return Some(path);
+        }
+        return Some(Step::Observe {
+            window: 0,
+            vision: false,
+        });
+    }
+    explicit_path(&lower)
+}
+
+fn explicit_path(lower: &str) -> Option<Step> {
+    let rest = lower.strip_prefix("open ")?;
+    if !rest.contains('→') {
+        return None;
+    }
+    let (path, suffix) = rest.split_once(". ").unwrap_or((rest, ""));
+    if !suffix.is_empty() {
+        let (text, tail) = suffix.split_once('?')?;
+        // A short answer-style qualifier can follow the question. Never
+        // discard a second command or a qualification of the requested path.
+        if !tail.trim().is_empty()
+            && !matches!(tail.trim(), "keep it short." | "be concise." | "briefly.")
+        {
+            return None;
+        }
+        if !["what ", "which ", "who ", "when ", "where ", "how many "]
+            .iter()
+            .any(|prefix| text.starts_with(prefix))
+            || text.contains(['?', '.', '!', ';', '→'])
+        {
+            return None;
+        }
+    }
+    if words(lower).any(|s| {
+        matches!(
+            s,
+            "not"
+                | "never"
+                | "cancel"
+                | "stop"
+                | "ignore"
+                | "unless"
+                | "if"
+                | "instead"
+                | "except"
+                | "without"
+                | "dont"
+                | "don"
+                | "before"
+                | "after"
+        )
+    }) {
+        return None;
+    }
+    let mut targets = Vec::<String>::new();
+    for piece in path.trim_end_matches('.').split('→') {
+        let name = piece.trim();
+        if name.is_empty()
+            || name.len() > 100
+            || targets.len() == 5
+            || !name
+                .chars()
+                .all(|c| c.is_alphanumeric() || matches!(c, ' ' | '-' | '_' | '&'))
+            || targets
+                .iter()
+                .any(|prev| normalized(prev) == normalized(name))
+        {
+            return None;
+        }
+        targets.push(name.to_owned());
+    }
+    (targets.len() >= 2).then_some(Step::Navigate { window: 0, targets })
+}
+
+pub(super) fn select(
+    host: &impl Host,
+    goal: &str,
+    frame: &mut Frame,
+    target: &str,
+    exact_only: bool,
+) -> Result<Option<usize>> {
     if frame.controls_incomplete
         || frame.image.is_some()
         || !frame.window.active
         || policy::sensitive(&frame.window.bundle)
     {
-        return None;
+        return Ok(None);
     }
     let query = normalized(target);
     let mut candidates: Vec<_> = frame
@@ -111,8 +203,11 @@ pub(super) fn select(host: &impl Host, goal: &str, frame: &Frame, target: &str) 
             name == query
         });
         if let Some(first) = matches.next() {
-            return matches.next().is_none().then_some(first.index);
+            return Ok(matches.next().is_none().then_some(first.index));
         }
+    }
+    if exact_only {
+        return Ok(None);
     }
     candidates.retain(|c| c.score > 0);
     // Never let an omitted option turn an ambiguous selection into a click.
@@ -123,12 +218,16 @@ pub(super) fn select(host: &impl Host, goal: &str, frame: &Frame, target: &str) 
             .enumerate()
             .any(|(i, c)| candidates[..i].iter().any(|other| other.key == c.key))
     {
-        return None;
+        return Ok(None);
     }
     candidates.sort_by_key(|c| (std::cmp::Reverse(c.score), c.index));
-    let names = candidates.iter().map(|c| c.name).collect::<Vec<_>>();
-    let slot = host.choose_control(target, &names)?;
-    Some(candidates.get(slot)?.index)
+    let (indices, names): (Vec<_>, Vec<_>) = candidates
+        .into_iter()
+        .map(|c| (c.index, c.name.to_owned()))
+        .unzip();
+    let names = names.iter().map(String::as_str).collect::<Vec<_>>();
+    let slot = host.choose_control(frame, target, &names)?;
+    Ok(slot.and_then(|i| indices.get(i).copied()))
 }
 
 fn options(names: &[&str]) -> Vec<(String, String)> {

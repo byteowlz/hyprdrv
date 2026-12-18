@@ -29,6 +29,8 @@ use crate::goal::Action;
 
 #[path = "ax_wake.rs"]
 mod ax_wake;
+#[path = "perception.rs"]
+mod perception;
 
 type Result<T> = std::result::Result<T, &'static str>;
 const ACCESS: &str = "Allow hyprdrv in Privacy & Security → Accessibility, then reopen it.";
@@ -53,6 +55,10 @@ pub(crate) struct Window {
 }
 
 impl Window {
+    fn same_target(&self, other: &Self) -> bool {
+        self.pid == other.pid && self.id == other.id && self.bundle == other.bundle
+    }
+
     fn target(&self) -> ActionTarget {
         ActionTarget::Window {
             pid: self.pid,
@@ -166,6 +172,12 @@ pub(crate) struct Frame {
 }
 
 impl Frame {
+    fn current(&self, latest: u64) -> bool {
+        self.revision != 0
+            && self.revision == latest
+            && self.captured.elapsed() <= Duration::from_secs(150)
+    }
+
     // A changed selection matters for navigation even when the exposed
     // label and value are identical. These AX handles never enter the prompt.
     pub(crate) fn changed_from(&self, before: &Self) -> bool {
@@ -389,6 +401,10 @@ impl Driver {
     }
 
     pub(crate) fn windows(&self) -> Result<Vec<Window>> {
+        self.windows_for(None)
+    }
+
+    fn windows_for(&self, pid: Option<u32>) -> Result<Vec<Window>> {
         // Listing targets ends this input's verification phase. Disarm
         // before any further planning, review or window handoff.
         self.wake.set(None);
@@ -396,7 +412,7 @@ impl Driver {
         let mut rows = self
             .runtime
             .block_on(self.sdk.list_windows(ListWindowsInput {
-                pid: None,
+                pid,
                 on_screen_only: Some(true),
             }))
             .map_err(|_| READ)?
@@ -517,10 +533,7 @@ impl Driver {
     pub(crate) fn act(&self, frame: &Frame, action: &Action) -> Result<()> {
         self.wake.set(None);
         self.alive()?;
-        if frame.revision == 0
-            || self.latest.replace(0) != frame.revision
-            || frame.captured.elapsed() > Duration::from_secs(150)
-        {
+        if !frame.current(self.latest.replace(0)) {
             return Err(STALE);
         }
         let visual = frame.image.is_some()

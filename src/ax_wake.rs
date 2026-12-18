@@ -1,5 +1,5 @@
-//! Disposable AX wake hint for one input. Only the worker's private run-loop
-//! mode services this source. Real state still comes from a fresh Cua read.
+//! Scoped AX wake hint for one input or pending request. Only the worker’s
+//! private run loop services this source. Cua still verifies actual changes.
 use std::cell::Cell;
 use std::ffi::c_void;
 use std::ptr;
@@ -8,9 +8,11 @@ use std::time::{Duration, Instant};
 use accessibility::AXUIElement;
 use accessibility_sys::{
     AXObserverAddNotification, AXObserverCreate, AXObserverGetRunLoopSource, AXObserverRef,
-    AXUIElementRef, kAXErrorNotificationUnsupported as UNSUPPORTED, kAXErrorSuccess as SUCCESS,
+    AXUIElementRef, kAXApplicationDeactivatedNotification,
+    kAXErrorNotificationUnsupported as UNSUPPORTED, kAXErrorSuccess as SUCCESS,
     kAXFocusedUIElementChangedNotification, kAXFocusedWindowChangedNotification,
-    kAXLayoutChangedNotification, kAXSelectedTextChangedNotification, kAXValueChangedNotification,
+    kAXLayoutChangedNotification, kAXSelectedChildrenChangedNotification,
+    kAXSelectedTextChangedNotification, kAXTitleChangedNotification, kAXValueChangedNotification,
     kAXWindowCreatedNotification,
 };
 use core_foundation::base::{CFType, TCFType};
@@ -62,6 +64,9 @@ impl Watch {
             kAXWindowCreatedNotification,
             kAXSelectedTextChangedNotification,
             kAXLayoutChangedNotification,
+            kAXTitleChangedNotification,
+            kAXSelectedChildrenChangedNotification,
+            kAXApplicationDeactivatedNotification,
         ] {
             if started.elapsed() >= SETUP_BUDGET {
                 break;
@@ -120,6 +125,20 @@ impl Drop for Watch {
     fn drop(&mut self) {
         CFRunLoop::get_current().remove_source(&self.source, self.mode.as_concrete_TypeRef());
         // Releasing the AX observer ends its subscriptions.
+    }
+}
+
+/// Service a pending notification without blocking a ready network reply.
+/// The monitor coalesces bursts. An unavailable source leaves timed polls.
+pub(super) fn pending(slot: &mut Option<Watch>) -> bool {
+    let Some(watch) = slot else { return false };
+    match watch.wait(0) {
+        CFRunLoopRunResult::HandledSource => true,
+        CFRunLoopRunResult::TimedOut => false,
+        CFRunLoopRunResult::Finished | CFRunLoopRunResult::Stopped => {
+            *slot = None;
+            false
+        }
     }
 }
 
