@@ -200,24 +200,31 @@ impl goal::Host for Desktop<'_> {
             .ok_or(crate::cua::STALE)?
     }
 
+    fn controls_only(&self) -> bool {
+        self.gateway.controls_only()
+    }
+
+    fn control_gate(&self) -> bool {
+        self.gateway.control_gate()
+    }
+
     fn choose_control(
         &self,
         current: &mut Frame,
         target: &str,
-        names: &[&str],
+        controls: goal::route::Controls,
     ) -> Result<Option<usize>> {
-        if self.gateway.control_model().is_none() {
+        if self.gateway.control_model().is_none() && !self.control_gate() {
             return Ok(None);
         }
         let api = self.gateway.clone();
         let target = target.to_owned();
-        let names = names
-            .iter()
-            .map(|name| name.to_string())
-            .collect::<Vec<_>>();
+        let app = current.window.app.clone();
+        let cancelled = self.worker.cancelled.clone();
         let rx = jobs::DECISIONS.spawn(&self.worker.cancelled, move || {
-            let names = names.iter().map(String::as_str).collect::<Vec<_>>();
-            api.choose_control(&target, &names)
+            api.select_control(&app, &target, &controls, || {
+                cancelled.load(Ordering::Acquire)
+            })
         })?;
         // A failed read is a hard stop, not an invitation to reuse old data.
         Ok(self
@@ -452,12 +459,19 @@ impl Worker {
             Some(api) => api,
             None => match Gateway::load()? {
                 Some(api) => api,
+                None if initial.is_none() && goal::route::quick_target(goal).is_some() => {
+                    Gateway::local_controls()?
+                        .ok_or("Choose a planner in Settings for desktop goals.")?
+                }
                 None => {
                     return initial.ok_or("Choose a planner in Settings for desktop goals.");
                 }
             },
         };
-        if matches!(&self.output, Output::Talk { .. }) {
+        let talk = matches!(&self.output, Output::Talk { .. });
+        if talk && gateway.controls_only() {
+            self.review(format!("Run local navigation? Share the target, app name and navigation labels with local models. Allow one verified click.\n\n{goal}"),None,None)?;
+        } else if talk {
             let extra = if crate::retrieval::enabled() {
                 " and local vqtrs"
             } else {
@@ -472,8 +486,13 @@ impl Worker {
                 .control_model()
                 .map(|m| format!(" Share the goal, titles and navigation labels with {m}."))
                 .unwrap_or_default();
+            let gate = if gateway.control_gate() {
+                " Local Kinglet can choose navigation controls."
+            } else {
+                ""
+            };
             self.review(format!(
-                "{prefix}Run automatically? Share app names and window text with {} via {}{extra}.{controls} Allow navigation, clicks and typing.\n\n{goal}",
+                "{prefix}Run automatically? Share app names and window text with {} via {}{extra}.{controls}{gate} Allow navigation, clicks and typing.\n\n{goal}",
                 gateway.model(),gateway.destination()
             ),None,None)?;
         }

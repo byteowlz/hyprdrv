@@ -39,6 +39,11 @@ fn ms(elapsed: Duration) -> f64 {
 }
 
 pub(crate) fn run(path: &str, show_text: bool) -> Result<(), String> {
+    println!("{}", replay(path, show_text)?);
+    Ok(())
+}
+
+pub(crate) fn replay(path: &str, show_text: bool) -> Result<serde_json::Value, String> {
     let file = std::fs::File::open(path).map_err(|_| "Cannot open the specified WAV.")?;
     let (rate, pcm) = audio(BufReader::new(file))?;
     let options = ears::Options::load()?;
@@ -101,8 +106,7 @@ pub(crate) fn run(path: &str, show_text: bool) -> Result<(), String> {
         report["transcript"] = json!(transcript);
         report["shortcut"] = json!(shortcut);
     }
-    println!("{report}");
-    Ok(())
+    Ok(report)
 }
 
 #[cfg(test)]

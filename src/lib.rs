@@ -18,6 +18,8 @@ mod gateway;
 #[cfg(target_os = "macos")]
 mod goal;
 #[cfg(target_os = "macos")]
+mod kinglet;
+#[cfg(target_os = "macos")]
 mod navigation;
 #[cfg(target_os = "macos")]
 mod planner;

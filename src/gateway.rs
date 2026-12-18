@@ -15,6 +15,7 @@ use serde::Deserialize;
 
 use crate::fast::{self, Choice};
 use crate::goal::{feedback, route};
+use crate::kinglet;
 use crate::planner::sequence::{Command, Decoder, Record};
 use crate::planner::{self, Step};
 use crate::preferences::{self, Kind, Preferences};
@@ -38,12 +39,14 @@ pub(crate) struct Gateway {
     route: Preferences,
     endpoint: Endpoint,
     local_decider: Option<u16>,
+    gate: Option<kinglet::Gate>,
     pub(crate) streaming: bool,
     client: Client,
 }
 
 #[derive(Clone)]
 enum Endpoint {
+    ControlsOnly,
     Local { port: u16, token: String },
     Remote(Url),
     OpenAi(Url),
@@ -235,6 +238,7 @@ impl Endpoint {
         suffix: &str,
     ) -> Result<RequestBuilder, &'static str> {
         match self {
+            Self::ControlsOnly => Err("Choose a planner in Settings for this task."),
             Self::Remote(url) | Self::OpenAi(url) => {
                 if matches!(self, Self::OpenAi(_))
                     && !matches!(
@@ -289,22 +293,51 @@ impl Gateway {
         let endpoint = Endpoint::resolve(root, &route)?;
         // Local control selection is explicitly enabled, independent of the
         // planner. Neither provider nor listener credentials go to this port.
-        let local_decider = std::env::var_os("HYPRDRV_D31_PORT")
+        let local_decider = Self::local_decider()?;
+        let client = Self::client()?;
+        Ok(Self {
+            route,
+            endpoint,
+            local_decider,
+            gate: kinglet::configured()?,
+            streaming: std::env::var("HYPRDRV_PLANNER_STREAM").as_deref() != Ok("0"),
+            client,
+        })
+    }
+
+    fn local_decider() -> Result<Option<u16>, &'static str> {
+        std::env::var_os("HYPRDRV_D31_PORT")
             .map(|v| {
                 v.to_str()
                     .and_then(|s| s.parse::<u16>().ok())
                     .filter(|p| *p > 0)
                     .ok_or("Invalid HYPRDRV_D31_PORT.")
             })
-            .transpose()?;
-        let client = Self::client()?;
-        Ok(Self {
-            route,
-            endpoint,
+            .transpose()
+    }
+
+    // No implicit service discovery or placeholder credentials. A local
+    // classifier alone can only handle explicit window navigation.
+    pub(crate) fn local_controls() -> Result<Option<Self>, &'static str> {
+        let Some(gate) = kinglet::configured()? else {
+            return Ok(None);
+        };
+        let local_decider = Self::local_decider()?;
+        if !gate.action && local_decider.is_none() {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            route: Preferences::default(),
+            endpoint: Endpoint::ControlsOnly,
+            gate: Some(gate),
             local_decider,
-            streaming: std::env::var("HYPRDRV_PLANNER_STREAM").as_deref() != Ok("0"),
-            client,
-        })
+            streaming: false,
+            client: Self::client()?,
+        }))
+    }
+
+    pub(crate) fn controls_only(&self) -> bool {
+        matches!(self.endpoint, Endpoint::ControlsOnly)
     }
 
     fn client() -> Result<Client, &'static str> {
@@ -343,6 +376,7 @@ impl Gateway {
 
     pub(crate) fn destination(&self) -> String {
         match &self.endpoint {
+            Endpoint::ControlsOnly => "local controls".into(),
             Endpoint::Local { .. } => "local EAVS".into(),
             Endpoint::Remote(url) => format!("EAVS at {}", url.as_str().trim_end_matches('/')),
             Endpoint::OpenAi(url) => url.as_str().trim_end_matches('/').to_owned(),
@@ -437,7 +471,56 @@ impl Gateway {
         Some(req.timeout(Duration::from_millis(1500)))
     }
 
-    pub(crate) fn choose_control(&self, target: &str, names: &[&str]) -> Option<usize> {
+    pub(crate) fn control_gate(&self) -> bool {
+        self.gate
+            .is_some_and(|gate| gate.action || self.control_model().is_some())
+    }
+
+    pub(crate) fn select_control(
+        &self,
+        app: &str,
+        target: &str,
+        controls: &route::Controls,
+        cancelled: impl Fn() -> bool,
+    ) -> Option<usize> {
+        if cancelled() {
+            return None;
+        }
+        let mut timing = crate::timing::Timing::new();
+        let slots = if let Some(gate) = self.gate {
+            let order = gate.rank(&self.client, app, target, &controls.labels)?;
+            timing.mark("kinglet");
+            if cancelled() {
+                return None;
+            }
+            let limit = if gate.action || self.local_decider.is_some() {
+                kinglet::TOP
+            } else {
+                route::LIMIT
+            };
+            let ballot = controls.ballot(&order, limit)?;
+            if gate.action {
+                let picked = gate.choose(&self.client, app, target, &controls.labels, &order)?;
+                timing.mark("action_model");
+                return ballot.contains(&picked).then_some(picked);
+            }
+            ballot
+        } else {
+            if controls.related.is_empty() || controls.related.len() > route::LIMIT {
+                return None;
+            }
+            controls.related.clone()
+        };
+        let names = slots
+            .iter()
+            .map(|&i| controls.name(i))
+            .collect::<Option<Vec<_>>>()?;
+        let picked = self.choose_control(target, &names)?;
+        timing.mark("action_model");
+        slots.get(picked).copied()
+    }
+
+    fn choose_control(&self, target: &str, names: &[&str]) -> Option<usize> {
         let model = self.control_model()?;
         let request = self
             .control_request()?
@@ -561,6 +644,36 @@ impl Gateway {
                 result,
             });
         }
+        if let Some(gate) = self.gate
+            && !cancelled()
+        {
+            let start = Instant::now();
+            let labels = [
+                "AXLink Inbox",
+                "AXLink Drafts",
+                "AXLink Archives",
+                "AXLink Projects",
+                "AXLink Outbox",
+                "AXLink All Mail",
+            ]
+            .map(String::from);
+            let result = gate
+                .rank(&self.client, "Mail", "open inbox", &labels)
+                .filter(|order| {
+                    order.first() == Some(&0)
+                        && (!gate.action
+                            || (!cancelled()
+                                && gate.choose(&self.client, "Mail", "open inbox", &labels, order)
+                                    == Some(0)))
+                })
+                .map(|_| "Inbox")
+                .ok_or("Kinglet unavailable, waiting or wrong first control.");
+            probes.push(Probe {
+                name: "Kinglet",
+                ms: start.elapsed().as_millis(),
+                result,
+            });
+        }
         if self.local_decider.is_some() && !cancelled() {
             let start = Instant::now();
             let result = self
@@ -574,7 +687,7 @@ impl Gateway {
                 result,
             });
         }
-        if !cancelled() {
+        if !self.controls_only() && !cancelled() {
             let start = Instant::now();
             let result = self.plan(QUESTION, &[], None, |_| Ok(())).map(|record| {
                 let Record::Single(p) = record else {
@@ -602,17 +715,26 @@ impl Gateway {
 }
 
 pub fn check() -> Result<(), String> {
-    let api = Gateway::load()?.ok_or("Choose a provider and planner in Settings first.")?;
+    let api = match Gateway::load()? {
+        Some(api) => api,
+        None => {
+            Gateway::local_controls()?.ok_or("Choose a provider and planner in Settings first.")?
+        }
+    };
     let probes = api.probe(|| false);
     for p in &probes {
         let model = match p.name {
             "Decision" => &api.route.decision_model,
+            "Kinglet" => p.name,
             "Local controls" => api.control_model().unwrap_or(p.name),
             _ => &api.route.model,
         };
         println!("{}  {} ms  {}", model, p.ms, p.result.unwrap_or_else(|e| e));
     }
     if probes.iter().any(|p| p.result.is_err()) {
+        if api.controls_only() {
+            return Err("Local control check failed. No actions ran.".into());
+        }
         match Gateway::fetch_models(&config()?, &api.route) {
             Ok(catalog) => {
                 println!(
@@ -643,6 +765,77 @@ mod tests {
             key: key.into(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn kinglet_ranking_is_private_and_decision_slots_map_back_to_the_offered_labels() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+        let gate = TcpListener::bind("127.0.0.1:0").unwrap();
+        let action = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut api = Gateway::connect(
+            Path::new("/no-listener"),
+            provider("https://example.org/v1", "test-api-key"),
+        )
+        .unwrap();
+        api.local_decider = Some(action.local_addr().unwrap().port());
+        api.gate = Some(kinglet::Gate {
+            port: gate.local_addr().unwrap().port(),
+            action: false,
+        });
+        let serve = std::thread::spawn(move || {
+            for (listener, path) in [(gate, "/rank"), (action, "/v1/systemone")] {
+                let (mut client, _) = listener.accept().unwrap();
+                client
+                    .set_read_timeout(Some(Duration::from_secs(3)))
+                    .unwrap();
+                let mut reader = BufReader::new(&client);
+                let mut header = String::new();
+                while !header.ends_with("\r\n\r\n") {
+                    assert!(reader.read_line(&mut header).unwrap() > 0);
+                }
+                let header = header.to_lowercase();
+                assert!(header.starts_with(&format!("post {path} ")));
+                assert!(!header.contains("authorization:") && !header.contains("x-eavs-token:"));
+                let length = header
+                    .lines()
+                    .find_map(|s| s.strip_prefix("content-length: "))
+                    .unwrap();
+                let mut bytes = vec![0; length.parse().unwrap()];
+                reader.read_exact(&mut bytes).unwrap();
+                let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                let reply=if path=="/rank" {
+                    assert_eq!(body,serde_json::json!({"app":"Mail","goal":"open personal invoices",
+                        "labels":["AXLink Vendor invoices","AXLink Personal invoices","AXTab Inbox"]}));
+                    serde_json::json!({"ready":true,"indices":[2,1,0],"margin":-2.})
+                } else {
+                    assert_eq!(body["questions"]["control"]["criteria"],serde_json::json!({
+                        "C0":"Personal invoices","C1":"Vendor invoices","NONE":"Missing, uncertain or ambiguous"}));
+                    serde_json::json!({"model":"vllm-sr/d3.1-nano","answers":{"control":{
+                        "type":"choice","choice":"C0","probabilities":{"C0":0.98,"C1":0.01,"NONE":0.01},"confidence":0.97}}})
+                }.to_string();
+                write!(
+                    client,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    reply.len(),
+                    reply
+                )
+                .unwrap();
+            }
+        });
+        let controls = route::Controls {
+            related: vec![0, 1],
+            labels: vec![
+                "AXLink Vendor invoices".into(),
+                "AXLink Personal invoices".into(),
+                "AXTab Inbox".into(),
+            ],
+        };
+        assert_eq!(
+            api.select_control("Mail", "open personal invoices", &controls, || false),
+            Some(1)
+        );
+        serve.join().unwrap();
     }
 
     #[test]

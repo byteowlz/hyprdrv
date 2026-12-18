@@ -121,11 +121,17 @@ pub(crate) trait Host {
     ) -> Result<()>;
     fn launch(&self, name: &str) -> Result<String>;
     fn shortcut(&self, shortcut: commands::Action) -> Result<String>;
+    fn controls_only(&self) -> bool {
+        false
+    }
+    fn control_gate(&self) -> bool {
+        false
+    }
     fn choose_control(
         &self,
         _current: &mut Frame,
         _target: &str,
-        _names: &[&str],
+        _controls: route::Controls,
     ) -> Result<Option<usize>> {
         Ok(None)
     }
@@ -374,6 +380,18 @@ pub(crate) fn execute(host: &impl Host, goal: &str, initial: Option<String>) -> 
     } else {
         None
     };
+    let mut quick = if host.control_gate()
+        && matches!(
+            first_step,
+            Some(Step::Observe {
+                window: 0,
+                vision: false
+            })
+        ) {
+        route::quick_target(goal)
+    } else {
+        None
+    };
     let mut direct = matches!(first_step, Some(Step::Navigate { .. }));
     let mut receipts = initial.into_iter().collect::<Vec<_>>();
     let mut prior = None;
@@ -392,6 +410,7 @@ pub(crate) fn execute(host: &impl Host, goal: &str, initial: Option<String>) -> 
         check()?;
         let mut selected = None;
         let mut streamed = false;
+        let mut local_target = None;
         if let Some(target) = path.pop_front() {
             host.status(&format!("Finding {target}…"))?;
             if let Some(f) = &mut frame
@@ -412,6 +431,28 @@ pub(crate) fn execute(host: &impl Host, goal: &str, initial: Option<String>) -> 
             }
             time.mark("control_selection");
             check()?;
+        } else if let Some(f) = frame.as_mut()
+            && let Some(target) = quick.take()
+            && windows.iter().any(|w| same(w, &f.window) && w.active)
+        {
+            host.status("Checking local controls…")?;
+            selected = route::select_with_intent(
+                host,
+                goal,
+                f,
+                &target,
+                &format!("open {target}"),
+                false,
+            )?;
+            check()?;
+            if let Some(index) = selected {
+                local_target = f
+                    .labels
+                    .get(&index)
+                    .and_then(|label| label.split_once(' '))
+                    .map(|(_, name)| name.to_owned());
+            }
+            time.mark("control_selection");
         }
         let proposal = if let Some(index) = selected {
             Step::Input(Action::Click { index })
@@ -433,6 +474,13 @@ pub(crate) fn execute(host: &impl Host, goal: &str, initial: Option<String>) -> 
                 }
                 feed.accept(record, None)?
             } else {
+                // Stop before building evidence. Local navigation does not
+                // authorize reranking window text or a planner request.
+                if host.controls_only() {
+                    return Err(
+                        "Local navigation couldn’t confirm the request. Check the window or choose a planner in Settings.",
+                    );
+                }
                 host.status(&format!("Planning · Step {turn} of {MAX_TURNS}"))?;
                 let items = evidence(
                     goal,
@@ -669,6 +717,10 @@ pub(crate) fn execute(host: &impl Host, goal: &str, initial: Option<String>) -> 
                         .as_ref()
                         .is_some_and(|new| route::arrived(&current, new, index))
                         && windows.iter().any(|w| same(w, &current.window) && w.active);
+                    if arrived && let Some(name) = local_target {
+                        check()?;
+                        return Ok(format!("Opened “{name}”."));
+                    }
                     if !arrived {
                         if stream.is_some() || streamed {
                             return Err(NO_PROGRESS);

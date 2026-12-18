@@ -2,9 +2,11 @@
 //! from the plan. Every handle and permission comes from the current window.
 use serde_json::{Value, json};
 
+use crate::kinglet;
+
 use super::{Action, Frame, Host, Result, Step, policy};
 
-const LIMIT: usize = 3;
+pub(crate) const LIMIT: usize = 3;
 const NONE: &str = "NONE";
 
 fn normalized(value: &str) -> String {
@@ -53,9 +55,8 @@ fn affinity(target: &str, name: &str) -> usize {
         .count()
 }
 
-struct Candidate<'a> {
+struct Candidate {
     index: usize,
-    name: &'a str,
     key: String,
     score: usize,
 }
@@ -172,11 +173,74 @@ fn explicit_path(lower: &str) -> Option<Step> {
     (targets.len() >= 2).then_some(Step::Navigate { window: 0, targets })
 }
 
+// A single navigation command can use the gate immediately after an
+// approved read. Qualifications and compound requests stay with the planner.
+pub(crate) fn quick_target(goal: &str) -> Option<String> {
+    let lower = goal.trim().trim_end_matches('.').to_lowercase();
+    let request = lower
+        .strip_prefix("in this window, ")
+        .or_else(|| lower.strip_prefix("in this window "))?;
+    let name = request.strip_prefix("open ")?;
+    if name.trim().is_empty()
+        || name.len() > 100
+        || name.split_whitespace().count() > 5
+        || !name
+            .chars()
+            .all(|c| c.is_alphabetic() || matches!(c, ' ' | '-'))
+        || qualified(name)
+        || !crate::commands::eligible(request)
+    {
+        return None;
+    }
+    Some(name.trim().to_owned())
+}
+
+// Slot IDs are local to this one observation. The gate sees safe control
+// labels only. The action model must see every plausible alternative.
+pub(crate) struct Controls {
+    pub labels: Vec<String>,
+    pub related: Vec<usize>,
+}
+
+impl Controls {
+    pub(crate) fn ballot(&self, order: &[usize], limit: usize) -> Option<Vec<usize>> {
+        if self.related.is_empty() || self.related.len() > limit {
+            return None;
+        }
+        let slots: Vec<_> = order
+            .iter()
+            .copied()
+            .filter(|idx| self.related.contains(idx))
+            .collect();
+        (slots.len() == self.related.len() && self.related.iter().all(|i| slots.contains(i)))
+            .then_some(slots)
+    }
+
+    pub(crate) fn name(&self, i: usize) -> Option<&str> {
+        self.labels
+            .get(i)?
+            .split_once(' ')
+            .map(|(_, name)| name.trim())
+    }
+}
+
 pub(super) fn select(
     host: &impl Host,
     goal: &str,
     frame: &mut Frame,
     target: &str,
+    exact_only: bool,
+) -> Result<Option<usize>> {
+    select_with_intent(host, goal, frame, target, target, exact_only)
+}
+
+// The explicit “open” verb belongs in the model prompt, not the label.
+pub(super) fn select_with_intent(
+    host: &impl Host,
+    goal: &str,
+    frame: &mut Frame,
+    target: &str,
+    intent: &str,
     exact_only: bool,
 ) -> Result<Option<usize>> {
     if frame.controls_incomplete
@@ -213,12 +277,7 @@ pub(super) fn select(
             }
             let key = normalized(name);
             let score = affinity(&query, &key);
-            Some(Candidate {
-                index,
-                name,
-                key,
-                score,
-            })
+            Some(Candidate { index, key, score })
         })
         .collect();
     // A book may show both a bare link and its numbered chapter in a
@@ -235,25 +294,42 @@ pub(super) fn select(
     if exact_only {
         return Ok(None);
     }
-    candidates.retain(|c| c.score > 0);
-    // Never let an omitted option turn an ambiguous selection into a click.
-    if candidates.is_empty()
-        || candidates.len() > LIMIT
-        || candidates
-            .iter()
-            .enumerate()
-            .any(|(i, c)| candidates[..i].iter().any(|other| other.key == c.key))
+    let gated = host.control_gate();
+    if !gated {
+        candidates.retain(|c| c.score > 0);
+    }
+    if candidates.len() > kinglet::SCREEN {
+        return Ok(None);
+    }
+    // Keep the gate's embedding cache stable across requests on a screen.
+    // Relevance order belongs to the ballot, never to the screen snapshot.
+    candidates.sort_by_key(|c| c.index);
+    let mut related: Vec<_> = candidates
+        .iter()
+        .enumerate()
+        .filter_map(|(i, c)| (c.score > 0).then_some(i))
+        .collect();
+    let limit = if gated { kinglet::TOP } else { LIMIT };
+    if related.is_empty()
+        || related.len() > limit
+        || related.iter().enumerate().any(|(i, &slot)| {
+            related[..i]
+                .iter()
+                .any(|&old| candidates[old].key == candidates[slot].key)
+        })
     {
         return Ok(None);
     }
-    candidates.sort_by_key(|c| (std::cmp::Reverse(c.score), c.index));
-    let (indices, names): (Vec<_>, Vec<_>) = candidates
-        .into_iter()
-        .map(|c| (c.index, c.name.to_owned()))
-        .unzip();
-    let names = names.iter().map(String::as_str).collect::<Vec<_>>();
-    let slot = host.choose_control(frame, target, &names)?;
-    Ok(slot.and_then(|i| indices.get(i).copied()))
+    related.sort_by_key(|&i| std::cmp::Reverse(candidates[i].score));
+    let labels = candidates
+        .iter()
+        .map(|c| frame.labels[&c.index].clone())
+        .collect();
+    let slot = host.choose_control(frame, intent, Controls { labels, related })?;
+    Ok(slot
+        .and_then(|i| candidates.get(i))
+        .filter(|c| c.score > 0)
+        .map(|c| c.index))
 }
 
 fn options(names: &[&str]) -> Vec<(String, String)> {
@@ -282,7 +358,7 @@ pub(crate) fn request(model: &str, target: &str, names: &[&str]) -> Value {
 }
 
 pub(crate) fn parse(reply: &Value, model: &str, names: &[&str]) -> Option<usize> {
-    if reply["model"] != model || names.is_empty() || names.len() > LIMIT {
+    if reply["model"] != model || names.is_empty() || names.len() > kinglet::TOP {
         return None;
     }
     let options = options(names);

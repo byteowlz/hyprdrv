@@ -1,0 +1,8 @@
+# Optional model-only modules from the MIT-licensed OpenDive reference.
+opendive @ git+https://github.com/sahilmahendrakar/opendive.git@e9e71e06c66e8935154cc4015626950b9ede0bd5
+peft==0.22.0
+pillow==13.0.0
+pyyaml==6.0.5
+rapidfuzz==4.0.1
+safetensors==0.8.0
+torchvision==0.29.2

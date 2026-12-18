@@ -28,6 +28,20 @@ talk:
 talk-fast $model=env("HYPRDRV_MOONSHINE_MODEL", "../moonshine/test-assets/tiny-streaming-en"): build
     bash scripts/voice-fast.sh "$model" "${CARGO_TARGET_DIR:-target}/debug/hyprdrv" talk
 
+# Fetch the optional gate, local action adapter and its base explicitly.
+install-kinglet:
+    uv run --python 3.12 --with-requirements scripts/kinglet/action.txt scripts/kinglet/gate.py install --action
+
+# Replay local model selection with simulated controls. No desktop interaction.
+check-kinglet:
+    uv run --offline --python 3.12 --with-requirements scripts/kinglet/action.txt scripts/kinglet/gate.py launch --action -- cargo test --locked --lib local_control_replay -- --ignored --nocapture
+
+talk-kinglet: build
+    uv run --offline --python 3.12 --with-requirements scripts/kinglet/action.txt scripts/kinglet/gate.py launch --action -- "${CARGO_TARGET_DIR:-target}/debug/hyprdrv" talk
+
+talk-earlybird $root=env("HYPRDRV_EARLYBIRD_ROOT", env("HOME") + "/.local/share/ears/earlybird-29m"): build
+    bash scripts/voice-fast.sh --earlybird "$root" "${CARGO_TARGET_DIR:-target}/debug/hyprdrv" talk
+
 speech-check:
     cargo run --locked -- talk --check
 
@@ -38,6 +52,7 @@ native-check:
     cargo run --locked -- guide --check
 
 check-all:
+    python3 -B -m unittest discover -s scripts/kinglet
     cargo fmt --check
     cargo check --workspace --all-targets --locked
     cargo clippy --workspace --all-targets --locked -- -D warnings

@@ -30,6 +30,9 @@ struct Script {
     transition: Cell<Option<Frame>>,
     choices: RefCell<Vec<(String, Vec<String>)>>,
     choice: Option<usize>,
+    gate: bool,
+    controls_only: bool,
+    controls: Option<Gateway>,
     cancel_on_choice: bool,
     hint: Cell<Option<feedback::Hint>>,
     invalidations: Cell<usize>,
@@ -58,6 +61,9 @@ impl Script {
             transition: Cell::new(None),
             choices: RefCell::default(),
             choice: None,
+            gate: false,
+            controls_only: false,
+            controls: None,
             cancel_on_choice: false,
             hint: Cell::new(None),
             invalidations: Cell::new(0),
@@ -200,7 +206,38 @@ impl Host for Script {
     fn shortcut(&self, _: commands::Action) -> Result<String> {
         panic!("unexpected shortcut")
     }
-    fn choose_control(&self, _: &mut Frame, target: &str, names: &[&str]) -> Result<Option<usize>> {
+    fn controls_only(&self) -> bool {
+        self.controls_only
+    }
+    fn rerank(&self) -> bool {
+        assert!(
+            !self.controls_only,
+            "local-only session prepared window evidence"
+        );
+        false
+    }
+    fn control_gate(&self) -> bool {
+        self.gate
+    }
+    fn choose_control(
+        &self,
+        current: &mut Frame,
+        target: &str,
+        controls: route::Controls,
+    ) -> Result<Option<usize>> {
+        if let Some(api) = &self.controls {
+            return Ok(
+                api.select_control(&current.window.app, target, &controls, || {
+                    self.cancelled.get()
+                }),
+            );
+        }
+        let names = controls
+            .related
+            .iter()
+            .copied()
+            .map(|i| controls.name(i).unwrap())
+            .collect::<Vec<_>>();
         self.choices.borrow_mut().push((
             target.to_owned(),
             names.iter().map(|name| name.to_string()).collect(),
@@ -208,7 +245,7 @@ impl Host for Script {
         if self.cancel_on_choice {
             self.cancelled.set(true);
         }
-        Ok(self.choice)
+        Ok(self.choice.and_then(|i| controls.related.get(i).copied()))
     }
     fn input(
         &self,
@@ -1092,4 +1129,179 @@ fn streamed_find_cannot_start_from_an_unrelated_goal() {
         Err(INTERRUPTED)
     );
     assert!(host.actions.borrow().is_empty());
+}
+
+const LOCAL_GOAL: &str = "In this window, open my personal invoices.";
+
+#[test]
+fn gated_navigation_checks_the_result_without_a_planner_roundtrip() {
+    let mut host =
+        Script::new(vec![]).with_pages(vec![invoice_options(), page("Personal invoices", &[])]);
+    host.gate = true;
+    host.choice = Some(0);
+    assert_eq!(
+        execute(&host, LOCAL_GOAL, None),
+        Ok("Opened “Personal invoices”.".into())
+    );
+    assert_eq!(*host.actions.borrow(), [Action::Click { index: 34 }]);
+    assert!(host.requests.borrow().is_empty());
+    assert_eq!(host.observations.get(), 2);
+    assert_eq!(
+        host.choices.borrow()[0].1,
+        ["Personal invoices", "Vendor invoices"]
+    );
+}
+
+#[test]
+fn local_navigation_matches_the_label_without_the_verb() {
+    for name in ["HR", "Inbox"] {
+        let other = format!("AXLink Open {name}");
+        let label = format!("AXLink {name}");
+        let mut host = Script::new(vec![]).with_pages(vec![
+            page("Mail", &[(1, &other), (2, &label)]),
+            page(name, &[]),
+        ]);
+        host.gate = true;
+        host.controls_only = true;
+        assert_eq!(
+            execute(&host, &format!("In this window open {name}."), None),
+            Ok(format!("Opened “{name}”."))
+        );
+        assert_eq!(*host.actions.borrow(), [Action::Click { index: 2 }]);
+        assert!(host.choices.borrow().is_empty());
+    }
+}
+
+#[test]
+fn local_abstention_stops_before_reranking_or_planning() {
+    let mut host = Script::new(vec![]).with_pages(vec![invoice_options()]);
+    host.gate = true;
+    host.controls_only = true;
+    assert!(
+        execute(&host, LOCAL_GOAL, None)
+            .unwrap_err()
+            .starts_with("Local navigation")
+    );
+    assert_eq!(host.choices.borrow().len(), 1);
+    assert!(host.requests.borrow().is_empty());
+    assert!(host.actions.borrow().is_empty());
+}
+
+#[test]
+fn abstention_or_unsupported_goal_leaves_the_planner_in_charge() {
+    for (enabled, goal, called) in [
+        (false, LOCAL_GOAL, false),
+        (true, LOCAL_GOAL, true),
+        (
+            true,
+            "In this window, do not open my personal invoices",
+            false,
+        ),
+        (
+            true,
+            "In this window, open my personal invoices and delete them",
+            false,
+        ),
+        (
+            true,
+            "In this window, open my invoices. Who sent them?",
+            false,
+        ),
+        (true, "In this window, open send", false),
+    ] {
+        let mut host =
+            Script::new(vec![Step::Ask("Which one?".into())]).with_pages(vec![invoice_options()]);
+        host.gate = enabled;
+        assert_eq!(
+            execute(&host, goal, None),
+            Ok("Which one?".into()),
+            "{goal}"
+        );
+        assert_eq!(host.choices.borrow().len(), usize::from(called), "{goal}");
+        assert!(host.actions.borrow().is_empty());
+        assert_eq!(host.requests.borrow().len(), 1);
+    }
+}
+
+#[test]
+fn cancellation_and_unrelated_destination_prevent_local_success() {
+    let mut host = Script::new(vec![]).with_pages(vec![invoice_options()]);
+    host.gate = true;
+    host.choice = Some(0);
+    host.cancel_on_choice = true;
+    assert_eq!(execute(&host, LOCAL_GOAL, None), Err("stopped"));
+    assert!(host.actions.borrow().is_empty());
+    let mut host =
+        Script::new(vec![answer()]).with_pages(vec![invoice_options(), page("Outbox", &[])]);
+    host.gate = true;
+    host.choice = Some(0);
+    assert!(execute(&host, LOCAL_GOAL, None).is_err());
+    assert_eq!(host.actions.borrow().len(), 1);
+}
+
+#[test]
+fn shortlist_cannot_hide_a_plausible_alternative() {
+    let controls = route::Controls {
+        labels: (0..20).map(|i| format!("AXLink {i}")).collect(),
+        related: vec![0, 1, 2, 3],
+    };
+    assert_eq!(
+        controls.ballot(&[19, 1, 3, 4, 0, 2], 16),
+        Some(vec![1, 3, 0, 2])
+    );
+    assert_eq!(controls.ballot(&[1, 3, 0, 2], 3), None);
+    assert_eq!(controls.ballot(&[0, 1, 2, 2], 16), None);
+    assert_eq!(controls.ballot(&[0, 1, 2, 19], 16), None);
+    assert_eq!(controls.ballot(&[], 16), None);
+}
+
+// Use actual loopback model servers only with an explicit invocation. No
+// provider settings, desktop state, microphone or actual input are used.
+#[test]
+#[ignore = "requires local Kinglet and either its action adapter or dcsnmkr D3.1"]
+fn local_control_replay() {
+    let api = Gateway::local_controls()
+        .unwrap()
+        .expect("explicitly enable local control models");
+    assert!(api.controls_only() && api.control_gate());
+    let mut goal = LOCAL_GOAL.to_owned();
+    if let Ok(path) = std::env::var("HYPRDRV_CONTROL_REPLAY_WAV") {
+        let report = crate::voice::bench::replay(&path, true).unwrap();
+        goal = report["transcript"].as_str().unwrap().to_owned();
+        eprintln!(
+            "eaRS release to drain acknowledgement {} ms",
+            report["release_to_ack_ms"]
+        );
+        assert!(
+            route::quick_target(&goal).is_some(),
+            "Speech did not yield a simple navigation command."
+        );
+    }
+    let mut elapsed = Vec::new();
+    for run in 0..7 {
+        let mut mail = invoice_options();
+        for n in 0..22 {
+            mail.labels.insert(100 + n, format!("AXLink Folder {n}"));
+        }
+        let mut host = Script::new(vec![Step::Ask("Fallback".into())])
+            .with_pages(vec![mail, page("Personal invoices", &[])]);
+        host.gate = true;
+        host.controls_only = true;
+        host.controls = Some(api.clone());
+        let start = Instant::now();
+        let reply = execute(&host, &goal, None);
+        let ms = start.elapsed().as_secs_f64() * 1000.;
+        eprintln!("synthetic desktop, two local models, run {run}: {reply:?} {ms:.1} ms");
+        assert_eq!(reply, Ok("Opened “Personal invoices”.".into()));
+        assert_eq!(*host.actions.borrow(), [Action::Click { index: 34 }]);
+        assert!(host.requests.borrow().is_empty());
+        if run > 0 {
+            elapsed.push(ms);
+        }
+    }
+    elapsed.sort_by(f64::total_cmp);
+    eprintln!(
+        "six warm runs, median {:.1} ms",
+        (elapsed[2] + elapsed[3]) / 2.
+    );
 }

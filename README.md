@@ -121,6 +121,57 @@ related control labels. It can pick one
 or abstain. A missing decision model, incomplete control list, duplicate
 match or weak score sends the task back to the planner.
 
+### Optional local Kinglet navigation
+
+On Apple silicon, [Kinglet](https://huggingface.co/sahilmahendrakar/Kinglet-2B)
+can pick a navigation control without a chat round trip. Install
+[uv](https://docs.astral.sh/uv/) and Git first. The first command downloads several
+GB including the pinned [OpenDive](https://github.com/sahilmahendrakar/opendive)
+model code, MiniLM gate, [Liquid d1-2B](https://huggingface.co/LiquidAI/d1-2B)
+and action adapter. Review the [model license](https://huggingface.co/sahilmahendrakar/Kinglet-2B/blob/main/LICENSE)
+before use. The models are separate from hyprdrv's MIT license.
+
+```sh
+just install-kinglet
+just check-kinglet
+just talk-kinglet
+```
+
+The check uses real local models with simulated controls. Talk runs the
+models offline on a private loopback port until you quit. To try it,
+bring a window with named links or tabs to the front and type or say
+“In this window, open my personal invoices.” Change the name to match
+your window. Review the goal once. This form can work without a configured
+planner. It reports success only after a new matching title or selection.
+With a planner configured, a miss or an unsupported goal can send current
+evidence to that provider under the normal goal review.
+
+The 23M CPU gate ranks up to 256 routine controls. It sees the target,
+app name and control labels from a completed goal. It caches the latest
+candidate embeddings in memory for up to five idle seconds. The 2B Metal
+model picks from up to 16 labels in screen order. Unique literal matches skip both models. A model-selected click needs a
+unique eligible label, a matching term, a score of at least 0.85 and a
+fresh window check. If the shortlist omits a plausible match, the shortcut
+stops. Wait, handoff and low scores produce no selection. Both models
+can make mistakes. They receive no screenshots, keystroke permissions
+or provider credentials in requests. They cannot approve a review.
+
+To use the gate with dcsnmkr instead, start D3.1 as described below,
+then run the following in the same shell as `HYPRDRV_D31_PORT`.
+
+```sh
+uv run --python 3.12 scripts/kinglet/gate.py install
+just build
+uv run --offline --python 3.12 scripts/kinglet/gate.py launch -- target/debug/hyprdrv talk
+```
+
+For a standalone gate use `service run --port 18770` instead of `launch`
+and set `HYPRDRV_KINGLET_PORT=18770` in the client. Set
+`HYPRDRV_KINGLET_ACTION=1` only with a server started with `--action`.
+Gate-only mode can use the configured decision provider when the local
+D3.1 service is absent. External decisions still receive at most three
+related names. Only use trusted local services.
+
 ### Streaming planner actions
 
 Talk and Pi request streamed chat completions by default. For "In the
@@ -421,9 +472,35 @@ Use `just talk` for the regular server and other languages.
 
 `HYPRDRV_EARS_PORT` selects a local port (1–65535). Audio always goes to
 127.0.0.1. `HYPRDRV_EARS_PAD_MS` appends 0–240 ms of digital silence in a
-burst before the final drain. The regular default is 0, the English
+burst before the final drain. The regular default is 0, the Moonshine
 launcher uses 120. No microphone audio after release is included.
 The app still waits for the final transcript and matching acknowledgement.
+
+### Optional Earlybird voice input
+
+An eaRS build with the `earlybird`
+feature and its `scripts/setup-earlybird.sh` installer can run
+[Earlybird 29M](https://huggingface.co/sahilmahendrakar/Earlybird-29M)
+on CPU. It predicts English words early and can add or miss words.
+This requires a development build of eaRS. Check for the installer in
+your checkout first. Use the normal voice path for other languages.
+
+```sh
+root="$HOME/.local/share/ears/earlybird-29m"
+(cd ../eaRS && bash scripts/setup-earlybird.sh "$root" && cargo build --locked --release --no-default-features --features earlybird --bin ears-server)
+export HYPRDRV_EARS_BIN="$PWD/../eaRS/target/release/ears-server"
+just talk-earlybird "$root"
+```
+
+The installer needs a new directory. On subsequent runs reuse the same
+directory and server binary. The launcher defaults to zero extra padding.
+Only the final transcript with its matching drain acknowledgement is used
+for a goal. To combine with Kinglet, run `just install-kinglet` once, then
+start both in the same session with the following command.
+
+```sh
+bash scripts/voice-fast.sh --earlybird "$root" just talk-kinglet
+```
 
 ### Measure recognition without running a goal
 
@@ -439,6 +516,11 @@ resampler, packet queue, cutoff and eaRS protocol as Talk. Only complete
 20 ms packets up to EOF are eligible. It never opens the mic, calls a
 planner or submits a goal. To include the transcript and any matching
 local shortcut ID in JSON, add `--show-text`.
+
+With Kinglet installed, `HYPRDRV_CONTROL_REPLAY_WAV=/path/to/command.wav just check-kinglet`
+also feeds the confirmed transcript into a simulated navigation test.
+Use the exact spoken request “In this window, open my personal invoices.”
+It needs a running eaRS server. It never clicks your desktop.
 
 Compare `release_to_ack_ms` across identical clips on warm servers.
 `first_preview_ms` starts with playback and can be null.
